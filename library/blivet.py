@@ -39,18 +39,23 @@ options:
             encryption_cipher:
                 description: encryption_cipher
                 type: str
+                required: false
             encryption_key:
                 description: encryption_key file, not the actual key
                 type: str
+                required: false
             encryption_key_size:
                 description: encryption_key_size
                 type: int
+                required: false
             encryption_luks_version:
                 description: encryption_luks_version
                 type: str
+                required: false
             encryption_password:
                 description: encryption_password
                 type: str
+                required: false
             encryption_clevis_pin:
                 description: encryption_clevis_pin
                 type: str
@@ -69,18 +74,23 @@ options:
             raid_level:
                 description: raid_level
                 type: str
+                required: false
             raid_device_count:
                 description: raid_device_count
                 type: int
+                required: false
             raid_spare_count:
                 description: raid_spare_count
                 type: int
+                required: false
             raid_metadata_version:
                 description: raid_metadata_version
                 type: str
+                required: false
             raid_chunk_size:
                 description: raid_chunk_size
                 type: str
+                required: false
             shared:
                 description: shared
                 type: bool
@@ -134,18 +144,22 @@ options:
                     mount_user:
                         description: mount_user
                         type: str
+                        required: false
                     mount_group:
                         description: mount_group
                         type: str
+                        required: false
                     mount_mode:
                         description: mount_mode
                         type: str
+                        required: false
                     name:
                         description: name
                         type: str
                     raid_level:
                         description: raid_level
                         type: str
+                        required: false
                     size:
                         description: size
                         type: str
@@ -168,15 +182,19 @@ options:
                     cache_mode:
                         description: cache_mode
                         type: str
+                        required: false
                     cache_size:
                         description: cache_size
                         type: str
+                        required: false
                     compression:
                         description: compression
                         type: bool
+                        required: false
                     deduplication:
                         description: deduplication
                         type: bool
+                        required: false
                     raid_disks:
                         description: raid_disks
                         type: list
@@ -185,12 +203,15 @@ options:
                     raid_stripe_size:
                         description: raid_stripe_size
                         type: str
+                        required: false
                     thin_pool_name:
                         description: thin_pool_name
                         type: str
+                        required: false
                     thin_pool_size:
                         description: thin_pool_size
                         type: str
+                        required: false
                     thin:
                         description: thin
                         type: bool
@@ -198,6 +219,7 @@ options:
                     vdo_pool_size:
                         description: vdo_pool_size
                         type: str
+                        required: false
                     part_type:
                         description: part_type
                         type: str
@@ -212,18 +234,23 @@ options:
             encryption_cipher:
                 description: encryption_cipher
                 type: str
+                required: false
             encryption_key:
                 description: encryption_key file, not the actual key
                 type: str
+                required: false
             encryption_key_size:
                 description: encryption_key_size
                 type: int
+                required: false
             encryption_luks_version:
                 description: encryption_luks_version
                 type: str
+                required: false
             encryption_password:
                 description: encryption_password
                 type: str
+                required: false
             fs_create_options:
                 description: fs_create_options
                 type: str
@@ -242,18 +269,22 @@ options:
             mount_user:
                 description: mount_user
                 type: str
+                required: false
             mount_group:
                 description: mount_group
                 type: str
+                required: false
             mount_mode:
                 description: mount_mode
                 type: str
+                required: false
             name:
                 description: name
                 type: str
             raid_level:
                 description: raid_level
                 type: str
+                required: false
             size:
                 description: size
                 type: str
@@ -273,15 +304,19 @@ options:
             raid_device_count:
                 description: raid_device_count
                 type: int
+                required: false
             raid_spare_count:
                 description: raid_spare_count
                 type: int
+                required: false
             raid_metadata_version:
                 description: raid_metadata_version
                 type: str
+                required: false
             raid_chunk_size:
                 description: raid_chunk_size
                 type: str
+                required: false
     packages_only:
         description: packages_only
         type: bool
@@ -291,6 +326,7 @@ options:
             - |
               disklabel type string (eg: 'gpt') to use, overriding the built-in logic in blivet
         type: str
+        required: false
     safe_mode:
         description:
             - boolean indicating that we should fail rather than implicitly/automatically
@@ -306,6 +342,7 @@ options:
     use_partitions:
         description: boolean indicating whether to create partitions on disks for pool backing devices
         type: bool
+        required: false
     destroy_partition_device:
         description: boolean indicating whether to destroy partition devices when removing pools
         type: bool
@@ -459,6 +496,17 @@ safe_mode = None       # do not remove any existing devices or formatting
 pool_defaults = dict()
 volume_defaults = dict()
 
+# names of parameters whose values the _update_from_device() methods can
+# retrieve from an existing device; _apply_defaults() looks these up even
+# when the role passes no default for them so that settings of pre-existing
+# volumes and pools are reported in the module output
+_COMMON_DEVICE_PARAM_NAMES = ('disks', 'encryption', 'encryption_key_size',
+                              'encryption_key', 'encryption_cipher',
+                              'encryption_luks_version')
+_RAID_DEVICE_PARAM_NAMES = ('raid_chunk_size', 'raid_device_count',
+                            'raid_level', 'raid_metadata_version',
+                            'raid_spare_count')
+
 
 def find_duplicate_names(dicts):
     """ Return a list of names that appear more than once in a list of dicts.
@@ -610,6 +658,9 @@ class BlivetBase(object):
 class BlivetVolume(BlivetBase):
     _type = "volume"
 
+    _device_param_names = _COMMON_DEVICE_PARAM_NAMES + (
+        'fs_type', 'fs_label', 'mount_point', 'size')
+
     def __init__(self, blivet_obj, volume, bpool=None):
         super(BlivetVolume, self).__init__(blivet_obj, volume)
         self._blivet_pool = bpool
@@ -723,10 +774,17 @@ class BlivetVolume(BlivetBase):
         return True
 
     def _apply_defaults(self):
-        for name, default in volume_defaults.items():
+        # iterate over the defaults and over the parameters that can be
+        # looked up on an existing device so that the device values are
+        # reported even when the role passes no default for them
+        names = list(volume_defaults)
+        names += [name for name in self._device_param_names
+                  if name not in names]
+        for name in names:
             if name in self._volume and self._volume[name] not in [None, list(), dict()]:
                 continue
 
+            default = volume_defaults.get(name)
             default = None if default in ('none', 'None', 'null') else default
 
             if self._device:
@@ -1351,6 +1409,8 @@ class BlivetLVMVolume(BlivetVolume):
 
 
 class BlivetMDRaidVolume(BlivetVolume):
+    _device_param_names = (BlivetVolume._device_param_names
+                           + _RAID_DEVICE_PARAM_NAMES)
 
     def _create_raid_members(self, member_names):
         members = list()
@@ -1542,6 +1602,9 @@ def _get_blivet_volume(blivet_obj, volume, bpool=None):
 class BlivetPool(BlivetBase):
     _type = "pool"
 
+    _device_param_names = (_COMMON_DEVICE_PARAM_NAMES
+                           + _RAID_DEVICE_PARAM_NAMES)
+
     def __init__(self, blivet_obj, pool):
         super(BlivetPool, self).__init__(blivet_obj, pool)
         self._disks = list()
@@ -1693,10 +1756,17 @@ class BlivetPool(BlivetBase):
         return True
 
     def _apply_defaults(self):
-        for name, default in pool_defaults.items():
+        # iterate over the defaults and over the parameters that can be
+        # looked up on an existing device so that the device values are
+        # reported even when the role passes no default for them
+        names = list(pool_defaults)
+        names += [name for name in self._device_param_names
+                  if name not in names]
+        for name in names:
             if name in self._pool and self._pool[name] not in [None, list(), dict()]:
                 continue
 
+            default = pool_defaults.get(name)
             default = None if default in ('none', 'None', 'null') else default
 
             if self._device:
