@@ -57,7 +57,8 @@
     _storage_test_expected_pv_type: "{{ storage_test_pool.raid_level }}"
   when:
     - storage_test_pool.type == 'lvm'
-    - storage_test_pool.raid_level is defined and storage_test_pool.raid_level is not none
+    - storage_test_pool.raid_level is defined
+    - storage_test_pool.raid_level is not none
     - storage_test_pool.raid_level | length > 0
     - not storage_test_pool.encryption
 

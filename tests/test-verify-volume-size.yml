@@ -62,7 +62,8 @@
 
 - name: Process thin pool sizes when applicable
   when:
-    - storage_test_volume.thin is defined and storage_test_volume.thin is not none
+    - storage_test_volume.thin is defined
+    - storage_test_volume.thin is not none
     - storage_test_volume.thin | bool
     - _storage_test_volume_present | bool
   block:
@@ -124,7 +125,8 @@
         storage_test_expected_thin_pool_size: "{{
           storage_test_pool_size.bytes }}"
       when:
-        - storage_test_volume.thin_pool_size is defined and storage_test_volume.thin_pool_size is not none
+        - storage_test_volume.thin_pool_size is defined
+        - storage_test_volume.thin_pool_size is not none
         - "'%' not in storage_test_volume.thin_pool_size"
 
     - name: Calculate the expected size based on pool size and percentage value - 2
@@ -133,7 +135,8 @@
           (_storage_test_max_thin_pool_size.bytes *
           ((storage_test_volume.thin_pool_size[:-1] | int) / 100.0)) }}"
       when:
-        - storage_test_volume.thin_pool_size is defined and storage_test_volume.thin_pool_size is not none
+        - storage_test_volume.thin_pool_size is defined
+        - storage_test_volume.thin_pool_size is not none
         - "'%' in storage_test_volume.thin_pool_size | string"
 
     - name: Establish base value for expected thin pool volume size
@@ -152,7 +155,8 @@
       set_fact:
         storage_test_expected_size: "{{ storage_test_expected_tp_volume_size }}"
       when:
-        - storage_test_volume.thin_pool_size is defined and storage_test_volume.thin_pool_size is not none
+        - storage_test_volume.thin_pool_size is defined
+        - storage_test_volume.thin_pool_size is not none
 
 - name: Show actual size
   debug:
