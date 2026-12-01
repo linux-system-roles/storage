@@ -23,7 +23,7 @@
       assert:
         that: storage_test_vdo_status.stdout | trim == "enabled"
         msg: VDO deduplication is off but it should not
-      when: storage_test_vdo_volume.deduplication | bool
+      when: storage_test_vdo_volume.deduplication | d(false) | bool
 
     - name: Get information about VDO compression
       command: >-
@@ -42,7 +42,7 @@
       assert:
         that: storage_test_vdo_status.stdout | trim == "enabled"
         msg: VDO compression is off but it should not
-      when: storage_test_vdo_volume.compression | bool
+      when: storage_test_vdo_volume.compression | d(false) | bool
 
 - name: Clear test variables
   set_fact:

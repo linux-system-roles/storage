@@ -35,7 +35,7 @@
   when:
     - storage_test_pool.state == 'present'
     - storage_test_pool.encryption
-    - not storage_test_pool.encryption_luks_version is none
+    - storage_test_pool.encryption_luks_version is defined and storage_test_pool.encryption_luks_version is not none
     - storage_test_pool.encryption_luks_version | length > 0
 
 - name: Check LUKS key size
@@ -51,7 +51,7 @@
   when:
     - storage_test_pool.state == 'present'
     - storage_test_pool.encryption
-    - not storage_test_pool.encryption_key_size is none
+    - storage_test_pool.encryption_key_size is defined and storage_test_pool.encryption_key_size is not none
     - storage_test_pool.encryption_key_size > 0
 
 - name: Check LUKS cipher
@@ -69,5 +69,5 @@
   when:
     - storage_test_pool.state == 'present'
     - storage_test_pool.encryption
-    - not storage_test_pool.encryption_cipher is none
+    - storage_test_pool.encryption_cipher is defined and storage_test_pool.encryption_cipher is not none
     - storage_test_pool.encryption_cipher | length > 0
