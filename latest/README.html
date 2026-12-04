@@ -153,6 +153,10 @@ id="toc-storage_safe_mode"><code>storage_safe_mode</code></a></li>
 id="toc-storage_destroy_partition_device"><code>storage_destroy_partition_device</code></a></li>
 <li><a href="#storage_udevadm_trigger"
 id="toc-storage_udevadm_trigger"><code>storage_udevadm_trigger</code></a></li>
+<li><a href="#storage_use_partitions"
+id="toc-storage_use_partitions"><code>storage_use_partitions</code></a></li>
+<li><a href="#storage_disklabel_type"
+id="toc-storage_disklabel_type"><code>storage_disklabel_type</code></a></li>
 </ul></li>
 <li><a href="#example-playbook" id="toc-example-playbook">Example
 Playbook</a></li>
@@ -505,6 +509,17 @@ id="storage_udevadm_trigger"><code>storage_udevadm_trigger</code></h2>
 <p>When true (the default is false), the role will use udevadm trigger
 to cause udev changes to take effect immediately. This may help on some
 platforms with "buggy" udev.</p>
+<h2 id="storage_use_partitions"><code>storage_use_partitions</code></h2>
+<p>When set to <code>true</code>, the role will create partitions on
+disks for pool backing devices. When set to <code>false</code>, the role
+will use the whole disk. When undefined (the default), the role
+automatically selects an appropriate layout based on the system and pool
+type.</p>
+<h2 id="storage_disklabel_type"><code>storage_disklabel_type</code></h2>
+<p>This specifies the disk label (partition table) type to use, such as
+<code>gpt</code> or <code>msdos</code>. When undefined (the default),
+the role automatically selects an appropriate label type based on the
+system and disk size.</p>
 <h1 id="example-playbook">Example Playbook</h1>
 <div class="sourceCode" id="cb2"><pre
 class="sourceCode yaml"><code class="sourceCode yaml"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="kw">-</span><span class="at"> </span><span class="fu">name</span><span class="kw">:</span><span class="at"> Manage storage</span></span>
