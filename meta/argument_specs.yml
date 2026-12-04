@@ -89,7 +89,7 @@ argument_specs:
               Whether the volume should exist (`present`) or be
               removed (`absent`).
           size:
-            type: raw
+            type: str
             description: >
               The size of the volume. Accepts human-readable size
               notation such as `10G` or `500M`, a percentage of
@@ -259,7 +259,7 @@ argument_specs:
               Whether the volume should be cached using
               dm-cache. Supported only for LVM volumes.
           cache_size:
-            type: raw
+            type: str
             description: >
               Size of the cache. Accepts human-readable size
               notation such as `30G` or `50GiB`, a non-negative
