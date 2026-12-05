@@ -29,7 +29,7 @@
       type: lvm
       disks: "{{ unused_disks }}"
       volumes:
-        - "{{ storage_test_tpm_dual | combine({'encryption_tpm2': {'pcrs': [7]}}) }}"
+        - "{{ storage_test_tpm_dual | combine({'encryption_tpm2': {'pcrs': []}}) }}"
         - "{{ storage_test_tpm_only }}"
   tags:
     - tests::lvm
@@ -90,7 +90,7 @@
           loop: [dual, exclusive]
           changed_when: false
 
-        - name: Read the resulting LUKS2 slot and token counts
+        - name: Verify the LUKS2 slot counts and enrolled PCRs
           ansible.builtin.command:
             argv: [cryptsetup, luksDump, --dump-json-metadata, "/dev/{{ storage_test_tpm_vg }}/{{ item.name }}"]
           register: storage_test_tpm_dump
@@ -98,10 +98,11 @@
           failed_when: >-
             storage_test_tpm_dump.rc != 0 or
             (storage_test_tpm_dump.stdout | from_json).keyslots | length != item.slots or
-            (storage_test_tpm_dump.stdout | from_json).tokens | length != 1
+            (storage_test_tpm_dump.stdout | from_json).tokens | length != 1 or
+            ((storage_test_tpm_dump.stdout | from_json).tokens.values() | first)['tpm2-pcrs'] != item.pcrs
           loop:
-            - {name: dual, slots: 2}
-            - {name: exclusive, slots: 1}
+            - {name: dual, slots: 2, pcrs: []}
+            - {name: exclusive, slots: 1, pcrs: [7]}
 
         - name: Repeat enrollment
           ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
@@ -120,7 +121,12 @@
           vars:
             __storage_failed_params:
               storage_pools:
-                - "{{ storage_test_tpm_pool | combine({'volumes': [storage_test_tpm_only | combine({'name': 'dual'})]}) }}"
+                - name: "{{ storage_test_tpm_vg }}"
+                  disks: "{{ unused_disks }}"
+                  volumes:
+                    - name: dual
+                      encryption: true
+                      encryption_tpm2: {mode: only, pcrs: []}
             __storage_failed_regex: refusing to convert existing keyslots
             __storage_failed_msg: An operator-owned passphrase slot must not be removed
 

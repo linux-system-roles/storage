@@ -6,6 +6,12 @@ from __future__ import absolute_import, division, print_function
 __metaclass__ = type
 
 from collections import namedtuple
+import logging
+
+try:
+    from unittest import mock
+except ImportError:  # Python 2
+    import mock
 
 import pytest
 
@@ -92,16 +98,14 @@ def test_only_present_volumes_can_request_options():
 
 
 def test_options_do_not_reformat_a_closed_luks_volume(monkeypatch):
-    class ClosedDevice(object):
-        format = RAW.format
-
-        @property
-        def raw_device(self):
-            return self
-
+    device = mock.Mock(type='lvmlv', disks=[])
+    device.format.type = 'luks'
+    device.raw_device = device
+    device.size.convert_to.return_value = 1024 ** 3
+    monkeypatch.setattr(blivet, 'log', logging.getLogger(__name__), raising=False)
     monkeypatch.setattr(blivet, 'safe_mode', False)
-    volume = blivet.BlivetVolume(Tree(), dict(name='lv', encryption=True, crypttab_options='noauto'))
-    volume._device = ClosedDevice()
+    volume = blivet.BlivetVolume(Tree(), dict(name='lv', crypttab_options='noauto'))
+    volume._device = device
     with pytest.raises(blivet.BlivetAnsibleError, match='closed LUKS'):
         volume.manage()
 

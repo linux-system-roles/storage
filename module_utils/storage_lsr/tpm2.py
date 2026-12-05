@@ -21,9 +21,12 @@ class TPM2Error(Exception):
 
 def command(argv, data=None):
     """Never put unlock material in argv, the environment, logs or error output."""
+    # Ansible 2.9 run_command calls fail_json on exec errors. Let the caller
+    # restore temporary mappings and report completed changes before emitting JSON.
     try:
-        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                close_fds=True, env=dict(os.environ, LC_ALL='C', SYSTEMD_LOG_LEVEL='err'))
+        proc = subprocess.Popen(  # pylint: disable=ansible-bad-function
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True, env=dict(os.environ, LC_ALL='C', SYSTEMD_LOG_LEVEL='err'))
     except OSError:
         raise TPM2Error("cannot execute %s for LUKS2 TPM enrollment" % argv[0])
     out, unused_stderr = proc.communicate(data)
@@ -44,8 +47,9 @@ def matching_token(header, pcrs):
     slots = token['keyslots']
     # systemd uses both dashes and underscores in the on-disk token ABI.
     fields = dict((k.replace('_', '-'), v) for k, v in token.items())
+    token_pcrs = fields.get('tpm2-pcrs')
     if (not idx.isdigit() or len(slots) != 1 or slots[0] not in header['keyslots']
-            or sorted(fields.get('tpm2-pcrs', [-1])) != pcrs
+            or not isinstance(token_pcrs, list) or sorted(token_pcrs) != pcrs
             or any(fields.get(k) for k in ('tpm2-pin', 'tpm2-pubkey', 'tpm2-pubkey-pcrs', 'tpm2-pcrlock', 'tpm2-nv-index'))):
         raise TPM2Error("existing TPM2 token does not match the requested PCR-only policy; refusing to replace it")
     return idx
@@ -163,8 +167,9 @@ class Enrollment(object):
         # Probe the selected target stack before making storage changes. Do not
         # touch the TPM, require extra tools or change behavior for other volumes.
         help_text = command(['systemd-cryptenroll', '--help'])
-        if b'--unlock-key-file=' not in help_text or b'--tpm2-public-key=' not in help_text:
-            raise TPM2Error("TPM enrollment requires systemd-cryptenroll with --unlock-key-file and --tpm2-public-key")
+        for option in (b'--unlock-key-file=', b'--tpm2-public-key=', b'--tpm2-with-pin='):
+            if option not in help_text:
+                raise TPM2Error("TPM enrollment requires systemd-cryptenroll with %s" % option.decode('ascii'))
         self.has_pcrlock = b'--tpm2-pcrlock=' in help_text
         crypto_help = command(['cryptsetup', '--help'])
         plugin = re.search(br'^LUKS2 external token plugin path: (/.+)\.$', crypto_help, re.MULTILINE)

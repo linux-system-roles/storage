@@ -28,7 +28,7 @@ class Device(object):
     def run(self, argv, data=None):
         self.calls.append((list(argv), data))
         if argv == ['systemd-cryptenroll', '--help']:
-            return b'--unlock-key-file= --tpm2-public-key= --tpm2-pcrlock='
+            return b'--unlock-key-file= --tpm2-public-key= --tpm2-with-pin= --tpm2-pcrlock='
         if argv == ['cryptsetup', '--help']:
             return b'LUKS2 external token plugin path: /plugins.\n'
         if argv == ['systemd-cryptenroll', '--tpm2-device=list']:
@@ -68,6 +68,31 @@ def request(d, mode='enroll', check=False, password=None):
     e = tpm2.Enrollment(dict(encryption_tpm2=dict(mode=mode, pcrs=[11, 7]), encryption_password=password), check)
     e.existing(d.path, d.uuid)
     return e
+
+
+def test_pcrless_token_requires_an_explicit_empty_array():
+    t = token()
+    header = {'tokens': {'5': t}, 'keyslots': {'1': {}}}
+    t['tpm2-pcrs'] = []
+    assert tpm2.matching_token(header, []) == '5'
+    with pytest.raises(tpm2.TPM2Error, match='refusing to replace'):
+        tpm2.matching_token(header, [7])
+    t['tpm2-pcrs'] = ''
+    with pytest.raises(tpm2.TPM2Error, match='refusing to replace'):
+        tpm2.matching_token(header, [])
+    del t['tpm2-pcrs']
+    with pytest.raises(tpm2.TPM2Error, match='refusing to replace'):
+        tpm2.matching_token(header, [])
+
+
+def test_missing_pin_option_is_rejected_before_device_access(monkeypatch):
+    def help_only(argv):
+        assert argv == ['systemd-cryptenroll', '--help']
+        return b'--unlock-key-file= --tpm2-public-key='
+
+    monkeypatch.setattr(tpm2, 'command', help_only)
+    with pytest.raises(tpm2.TPM2Error, match='--tpm2-with-pin'):
+        tpm2.Enrollment(dict(encryption_tpm2=dict(pcrs=[])), False)
 
 
 @pytest.mark.parametrize('options', [

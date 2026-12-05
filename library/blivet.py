@@ -439,6 +439,15 @@ crypts:
     returned: success
     type: list
     elements: dict
+tpm2_required:
+    description: Whether any present volume requests TPM2 enrollment.
+    returned: when checking packages for the requested storage
+    type: bool
+tpm2_enrollments:
+    description: Pending enrollment requests with the backing device path, LUKS UUID, input indices and check-mode plan flag.
+    returned: after managing the requested storage
+    type: list
+    elements: dict
 pools:
     description: list of dicts describing the pools w/ device path for each volume
     returned: success
