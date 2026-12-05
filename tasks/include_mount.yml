@@ -1,6 +1,14 @@
 ---
 # mount module call split by python version; args come from __storage_mount_args.
 
+# Assisted by OpenCode using model GPT-6.2 Astra
+# As with a regular mount, honor umask on creation and preserve an existing directory's mode.
+- name: Ensure the mount point exists for manual mounts  # noqa risky-file-permissions
+  ansible.builtin.file:
+    path: "{{ __storage_mount_args.path }}"
+    state: directory
+  when: mount_info.fstab_only | d(false)
+
 # python 2 (EL7/ansible 2.9, no ansible.posix collection): use the vendored
 # mount_python_27 copy, which retains python 2 support.
 - name: Manage mount - python 2
@@ -14,3 +22,8 @@
   mount: "{{ __storage_mount_args }}"  # noqa fqcn args[module]
   when:
     - ansible_facts['python_version'] is version('3', '>=')
+
+- name: Release a newly opened mapping to its requested mount
+  ansible.builtin.set_fact:
+    __storage_completed_luks_mounts: "{{ __storage_completed_luks_mounts + [mount_info.pending_luks_mount] }}"
+  when: mount_info.pending_luks_mount is defined

@@ -205,7 +205,7 @@
       opts: "{{ mount_info['opts'] | default(omit) }}"
       state: "{{ mount_info['state'] }}"
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            selectattr('state', 'match', '^absent$') | list }}"
+            selectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 
@@ -226,7 +226,7 @@
       opts: "{{ mount_info['opts'] | default(omit) }}"
       state: "{{ mount_info['state'] }}"
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            rejectattr('state', 'match', '^absent$') | list }}"
+            rejectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 
@@ -241,7 +241,7 @@
         mount_info['group'] != none or
         mount_info['mode'] != none
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            rejectattr('state', 'match', '^absent$') | list }}"
+            rejectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 

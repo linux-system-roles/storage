@@ -1,6 +1,26 @@
 # SPDX-License-Identifier: MIT
 ---
 
+# Assisted by OpenCode using model GPT-6.2 Astra
+- name: Require an absolute mount point for explicitly mounted LUKS volumes
+  ansible.builtin.assert:
+    that: __storage_volume.mount_point | d(storage_volume_defaults.mount_point | d('')) is match('^/')
+    fail_msg: >-
+      encryption_luks_final_state=mounted requires an absolute mount_point
+      for {{ __storage_volume.name }}
+  vars:
+    __storage_entries: >-
+      {{ (storage_pools | d([]) + [{'volumes': storage_volumes | d([])}]) | subelements('volumes', skip_missing=True) }}
+    __storage_volume: "{{ __storage_entries[item].1 }}"
+  # Loop over indices so failures do not print credential-bearing dictionaries.
+  loop: "{{ range(__storage_entries | length) | list }}"
+  loop_control:
+    label: "{{ __storage_volume.name }}"
+  when:
+    - __storage_entries[item].0.state | d('present') == 'present'
+    - __storage_volume.state | d('present') == 'present'
+    - __storage_volume.encryption_luks_final_state | d(storage_volume_defaults.encryption_luks_final_state | d('')) == 'mounted'
+
 - name: Assert size in storage_volumes is a string, integer, or float
   ansible.builtin.assert:
     that:

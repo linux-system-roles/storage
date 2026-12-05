@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: MIT
+# Assisted by OpenCode using model GPT-6.2 Astra
+---
+- name: Test per-volume LUKS mapping and mount state
+  hosts: all
+  become: true
+  tags: [tests::lvm]
+  vars:
+    __storage_min_size: 2g
+    __storage_max_return: 1
+    storage_test_mount: /opt/storage-luks-final-state
+    storage_test_volume:
+      name: manual
+      size: 768 MiB
+      encryption: true
+      encryption_password: test-only-final-state
+      fs_type: xfs
+      mount_point: "{{ storage_test_mount }}"
+      mount_options: defaults,noauto
+      mount_mode: "0701"
+    storage_test_pool:
+      name: final_state_test
+      disks: "{{ unused_disks }}"
+      volumes:
+        - "{{ storage_test_volume | combine(policy) }}"
+  tasks:
+    - name: Prepare the role and find an unused disk
+      ansible.builtin.include_tasks: tasks/setup.yml
+
+    - name: Check that the fixture mount point is unused
+      ansible.builtin.stat:
+        path: "{{ storage_test_mount }}"
+      register: storage_test_dir
+
+    - name: Require an unused directory for the fixture
+      ansible.builtin.assert:
+        that: not storage_test_dir.stat.exists
+
+    - name: Reject mounted without a declared mount point
+      ansible.builtin.include_tasks: verify-role-failed.yml
+      vars:
+        policy: {encryption_luks_final_state: mounted, mount_point: ""}
+        __storage_failed_params:
+          storage_pools: ["{{ storage_test_pool }}"]
+        __storage_failed_exception: "requires an absolute mount_point"
+
+    - name: Exercise LUKS runtime policy on a disposable LV
+      block:
+        - name: Apply or preview each transition and inspect the actual stack
+          ansible.builtin.include_tasks: tasks/luks_final_state.yml
+          loop:
+            # policy, check mode, expected kernel state, predicted/actual change
+            - [preserve, false, closed, true]
+            - [preserve, false, closed, false]
+            - [open, true, closed, true]
+            - [mounted, true, closed, true]
+            - [closed, false, closed, false]
+            - [open, false, open, true]
+            - [open, false, open, false]
+            - [preserve, false, open, false]
+            - [closed, true, open, true]
+            - [closed, false, closed, true]
+            - [mounted, false, mounted, true]
+            - [mounted, false, mounted, false]
+            - [preserve, false, mounted, false]
+            - [open, false, mounted, false]
+          loop_control:
+            loop_var: transition
+
+        - name: Refuse to close a mounted filesystem
+          ansible.builtin.include_tasks: verify-role-failed.yml
+          vars:
+            policy: {encryption_luks_final_state: closed}
+            __storage_failed_params:
+              storage_pools: ["{{ storage_test_pool }}"]
+            __storage_failed_regex: "cannot close LUKS mapping .*in use"
+            __storage_failed_msg: The role must refuse to close a busy mapper
+
+        - name: Check that the existing mount survived the failed close
+          ansible.builtin.command:
+            argv: [findmnt, -rnM, "{{ storage_test_mount }}", -o, ID]
+          changed_when: false
+          register: storage_test_mount_after
+
+        - name: Require the same kernel mount
+          ansible.builtin.assert:
+            that: storage_test_mount_after.stdout == storage_test_mount_id
+
+        - name: Unmount the fixture and leave the mapper open
+          ansible.builtin.command:
+            argv: [umount, --, "{{ storage_test_mount }}"]
+          changed_when: true
+
+        - name: Close the mapper for the failed mount test
+          ansible.builtin.include_tasks: tasks/luks_final_state.yml
+          vars:
+            transition: [closed, false, closed, true]
+
+        - name: Keep a closed mapper closed without credentials or payload settings
+          ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            storage_pools:
+              - name: final_state_test
+                disks: "{{ unused_disks }}"
+                volumes:
+                  - name: manual
+                    encryption_luks_final_state: closed
+
+        - name: Require a no-op without inspecting the payload
+          ansible.builtin.assert:
+            that:
+              - not blivet_output.changed
+              - blivet_output.mounts | length == 0
+
+        - name: Request a mount with an invalid filesystem option
+          ansible.builtin.include_tasks: verify-role-failed.yml
+          vars:
+            policy:
+              encryption_luks_final_state: mounted
+              mount_options: noauto,invalid-storage-test-option
+            __storage_failed_params:
+              storage_pools: ["{{ storage_test_pool }}"]
+            __storage_failed_exception: "Error mounting"
+
+        - name: Verify the failed mount did not leak the unlock
+          ansible.builtin.command:
+            argv: [lsblk, -nr, -o, TYPE, /dev/final_state_test/manual]
+          register: storage_test_after_failure
+          changed_when: false
+          failed_when: "'crypt' in storage_test_after_failure.stdout_lines"
+
+        - name: Verify the omitted policy still mounts noauto
+          ansible.builtin.include_tasks: tasks/luks_final_state.yml
+          vars:
+            transition: [omitted, false, mounted, false]
+      always:
+        - name: Remove the disposable volume group
+          ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            storage_safe_mode: false
+            storage_pools:
+              - name: final_state_test
+                disks: "{{ unused_disks }}"
+                state: absent
+          tags: [tests::cleanup]
+
+        - name: Remove the empty fixture mount point
+          ansible.builtin.command:
+            argv: [rmdir, --, "{{ storage_test_mount }}"]
+            removes: "{{ storage_test_mount }}"
+          tags: [tests::cleanup]

@@ -253,6 +253,28 @@ class TestLUKSMapNames(PatchTestCase):
         self.assertEqual(blivet.temporary_luks_formats, [])
         self.assertFalse(self.device.format.status)
 
+    def test_explicit_state_owns_a_new_unlock_on_apply_failure(self):
+        self.udev.get_device.side_effect = None
+        self.udev.get_device.return_value = None
+        with self.assertRaises(blivet.BlivetAnsibleError):
+            self.lookup(encryption_luks_final_state='preserve')
+        self.guard.protect.assert_called_once_with('custom')
+        self.assertEqual(blivet.temporary_luks_formats, [self.device.format])
+
+    def test_closed_refuses_a_busy_mapper_without_a_filesystem_mount(self):
+        self.device.format.status = True
+        mapper = FakeDevice('/dev/mapper/active-name', fmt_type=None, raw_device=self.device)
+        mapper.name = 'active-name'
+        self.device.children.append(mapper)
+        blockdev = mock.Mock()
+        blockdev.crypto_luks_status.return_value = 'busy'
+        self.patch(blivet, 'BlockDev', blockdev)
+        with self.assertRaises(blivet.BlivetAnsibleError):
+            self.lookup(encryption_luks_final_state='closed')
+        blockdev.crypto_luks_status.assert_called_once_with(mapper.name)
+        self.assertFalse(blockdev.crypto_luks_close.called)
+        self.assertEqual(blivet.temporary_luks_formats, [])
+
 
 class TestSwapActivation(PatchTestCase):
     def setUp(self):

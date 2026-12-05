@@ -320,6 +320,27 @@ variables:
   their names. Reopening does not rewrite crypttab or change LUKS keys or options.
   Swap on a mapping opened only for check-mode inspection is not activated.
 
+- `encryption_luks_final_state`
+
+  Controls the runtime state of an encrypted volume, independently of the
+  boot options in `fstab` and `crypttab`. If omitted, the role mounts a volume
+  with a configured `mount_point`, even when `mount_options` includes `noauto`.
+
+  | Value | Result of a normal run |
+  | --- | --- |
+  | `preserve` | Keep the mapping and mounts as found. A newly created volume ends closed and unmounted. |
+  | `open` | Leave the mapping open. Keep existing mounts and do not request a new one. |
+  | `mounted` | Leave the mapping open and mount the filesystem at the declared absolute `mount_point`. |
+  | `closed` | Leave the mapping closed. An existing mount, active swap, or another user of the mapper causes an error; the role does not force it closed. |
+
+  For example, a manually mounted filesystem can declare `mount_point: /srv/secret`,
+  `mount_options: defaults,noauto` and `encryption_luks_final_state: preserve`.
+  The role maintains its `fstab` entry even while the volume is closed. Filesystem
+  ownership and permissions apply only when the filesystem is mounted there.
+  Supply a password or key file to manage the contents of a closed volume.
+  Check mode reports the requested transition but leaves the mapping and mounts
+  as it found them.
+
 - `encryption_password`
 
   This string specifies a password or passphrase used to unlock/open the LUKS volume.
