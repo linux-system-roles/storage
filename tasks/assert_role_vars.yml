@@ -4,7 +4,9 @@
 # Assisted by OpenCode using model GPT-6.2 Astra
 - name: Require an absolute mount point for explicitly mounted LUKS volumes
   ansible.builtin.assert:
-    that: __storage_volume.mount_point | d(storage_volume_defaults.mount_point | d('')) is match('^/')
+    that: >-
+      (__storage_volume.mount_point if __storage_volume.mount_point | d(none) is not none
+       else storage_volume_defaults.mount_point | d('')) is match('^/')
     fail_msg: >-
       encryption_luks_final_state=mounted requires an absolute mount_point
       for {{ __storage_volume.name }}
@@ -19,7 +21,7 @@
   when:
     - __storage_entries[item].0.state | d('present') == 'present'
     - __storage_volume.state | d('present') == 'present'
-    - __storage_volume.encryption_luks_final_state | d(storage_volume_defaults.encryption_luks_final_state | d('')) == 'mounted'
+    - __storage_volume.encryption_luks_final_state | d(storage_volume_defaults.encryption_luks_final_state | d(''), true) == 'mounted'
 
 - name: Assert size in storage_volumes is a string, integer, or float
   ansible.builtin.assert:

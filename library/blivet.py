@@ -1186,6 +1186,8 @@ class BlivetVolume(BlivetBase):
                 mount_point = volume_defaults.get('mount_point')
             if not mount_point or not os.path.isabs(mount_point):
                 raise BlivetAnsibleError("encryption_luks_final_state=mounted requires an absolute mount_point for volume '%s'" % self._volume['name'])
+            # Keep the requested default when adopting an unmounted filesystem.
+            self._volume['mount_point'] = mount_point
         # look up the device
         self._look_up_device()
 

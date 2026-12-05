@@ -129,6 +129,31 @@
           changed_when: false
           failed_when: "'crypt' in storage_test_after_failure.stdout_lines"
 
+        - name: Preview a mount point supplied by the volume defaults
+          ansible.builtin.include_tasks:
+            file: tasks/run_role_with_clear_facts.yml
+            apply:
+              check_mode: true
+          vars:
+            storage_volume_defaults:
+              mount_point: "{{ storage_test_mount }}"
+              mount_options: defaults,noauto
+            storage_pools:
+              - name: final_state_test
+                disks: "{{ unused_disks }}"
+                volumes:
+                  - name: manual
+                    encryption_password: "{{ storage_test_volume.encryption_password }}"
+                    encryption_luks_final_state: mounted
+
+        - name: Check that the existing volume will be mounted at the requested path
+          ansible.builtin.assert:
+            that:
+              - blivet_output.changed
+              - >-
+                blivet_output.mounts | selectattr('state', 'equalto', 'mounted') |
+                map(attribute='path') | list == [storage_test_mount]
+
         - name: Verify the omitted policy still mounts noauto
           ansible.builtin.include_tasks: tasks/luks_final_state.yml
           vars:
