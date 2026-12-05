@@ -18,9 +18,8 @@
 
 - name: Read the actual mount ID
   ansible.builtin.command:
-    argv: [findmnt, -rnM, "{{ storage_test_mount }}", -o, ID]
+    argv: "{{ storage_test_read_mount_id }}"
   changed_when: false
-  failed_when: storage_test_mount_result.rc not in [0, 1]
   register: storage_test_mount_result
 
 - name: Check the result, the runtime state and preservation of existing mounts
@@ -28,7 +27,7 @@
     that:
       - transition[0] == 'omitted' or blivet_output.changed == transition[3]
       - "('crypt' in storage_test_stack.stdout_lines) == (transition[2] != 'closed')"
-      - (storage_test_mount_result.rc == 0) == (transition[2] == 'mounted')
+      - (storage_test_mount_result.stdout | length > 0) == (transition[2] == 'mounted')
       - >-
         not (transition[0] in ['preserve', 'open'] and transition[2] == 'mounted') or
         storage_test_mount_result.stdout == storage_test_mount_id

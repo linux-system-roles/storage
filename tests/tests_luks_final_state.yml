@@ -9,6 +9,8 @@
     __storage_min_size: 2g
     __storage_max_return: 1
     storage_test_mount: /opt/storage-luks-final-state
+    # Older findmnt versions cannot distinguish this mount point from its parent.
+    storage_test_read_mount_id: [awk, -v, "target={{ storage_test_mount }}", '$5 == target {print $1}', /proc/self/mountinfo]
     storage_test_volume:
       name: manual
       size: 768 MiB
@@ -78,7 +80,7 @@
 
         - name: Check that the existing mount survived the failed close
           ansible.builtin.command:
-            argv: [findmnt, -rnM, "{{ storage_test_mount }}", -o, ID]
+            argv: "{{ storage_test_read_mount_id }}"
           changed_when: false
           register: storage_test_mount_after
 
