@@ -107,6 +107,19 @@ def test_same_depth_keeps_configured_order():
     assert paths(mount_info) == ["/srv", "/data", "/opt"]
 
 
+# Assisted by OpenCode using model GPT-6.2 Astra
+def test_fstab_only_relocation_does_not_unmount_or_chmod_the_underlay():
+    volume = make_volume("manual", "/new")
+    volume.update(encryption_luks_final_state="preserve", _fstab_only=True, _mounted_here=False, mount_mode="0700")
+    fstab = mock.Mock()
+    fstab.lookup.side_effect = lambda field, value: (dict(mount_point="/old", fs_type="ext4")
+                                                     if field == "device_id" and value == volume["_mount_id"] else None)
+    removed, added = blivet.get_mount_info([], [volume], [], fstab)
+    assert removed == dict(path="/old", state="absent_from_fstab")
+    assert added["path"] == "/new" and added["state"] == "present"
+    assert added["mode"] is None
+
+
 def test_trailing_slash_and_absent_volumes():
     pools = [make_pool("pool", [make_volume("a", "/boot/"),
                                 make_volume("b", "/"),
