@@ -19,7 +19,7 @@
       - "{{ storage_test_luks_restore.device | basename }}"
     stdin: "{{ storage_test_luks_restore.password | default(omit) }}"
     stdin_add_newline: false
-  no_log: true
+  no_log: "{{ storage_secure_logging | d(true) }}"
   changed_when: true
   check_mode: false
   when: not storage_test_luks_cleanup_mapping.stat.exists

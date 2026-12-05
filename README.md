@@ -313,6 +313,7 @@ variables:
   The role temporarily masks discovered cryptsetup services during inspection,
   including in check mode, and restores their unmasked state in its cleanup block.
   Services already masked (persistently or at runtime) are left masked.
+  If the play is killed before cleanup, units masked by that run can remain masked.
 
   When reopening, an unambiguous existing `/etc/crypttab` entry supplies the mapper
   name. Conflicting or occupied names cause an error; already-open mappings keep

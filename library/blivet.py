@@ -478,7 +478,7 @@ from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.storage_lsr.argument_validator import validate_parameters
 
 if BLIVET_PACKAGE:
-    from gi.repository import BlockDev, GLib
+    from gi.repository import BlockDev, GLib  # pylint: disable=import-error
 
     blivet_flags.debug = True
     blivet_flags.allow_online_fs_resize = True
@@ -551,7 +551,7 @@ class CheckModeLUKSUdev(object):
         self.rule = None
 
     def _reload(self):
-        rc, _, err = self.module.run_command(['udevadm', 'control', '--reload-rules'])
+        rc, _unused, err = self.module.run_command(['udevadm', 'control', '--reload-rules'])
         if rc:
             raise BlivetAnsibleError("failed to reload temporary LUKS udev rule: %s" % err)
 

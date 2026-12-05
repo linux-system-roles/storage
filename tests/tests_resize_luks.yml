@@ -77,7 +77,7 @@
             stdin: "{{ storage_test_resize_password }}"
             stdin_add_newline: false
           changed_when: true
-          no_log: true
+          no_log: "{{ storage_secure_logging | d(true) }}"
 
         - name: Open the existing volume with a custom mapper name
           ansible.builtin.command:
@@ -92,7 +92,7 @@
             stdin_add_newline: false
           register: storage_test_resize_open
           changed_when: true
-          no_log: true
+          no_log: "{{ storage_secure_logging | d(true) }}"
 
         - name: Create XFS on the existing mapping
           ansible.builtin.command:
