@@ -310,8 +310,9 @@ variables:
   mount or reformat the filesystem. Failure to close a temporary mapping is
   reported as an error.
 
-  The role temporarily masks discovered cryptsetup services during inspection,
-  including in check mode, and restores their unmasked state in its cleanup block.
+  Check mode does not mask or unmask cryptsetup services. A temporary udev rule
+  keeps systemd from activating consumers of the specific mapper opened for inspection.
+  In normal mode the role temporarily masks discovered cryptsetup services.
   Services already masked (persistently or at runtime) are left masked.
   If the play is killed before cleanup, units masked by that run can remain masked.
 

@@ -83,6 +83,7 @@
 
 - name: Manage storage devices and check for errors
   vars:
+    # Assisted by OpenCode using model GPT-6.2 Astra
     # rejectattr required because the fix to service_facts is on Ansible > 2.12 only
     # https://github.com/ansible/ansible/pull/75326
     storage_cryptsetup_services: "{{
@@ -95,20 +96,19 @@
       map(attribute='name') |
       select('match', '^systemd-cryptsetup@') |
       list
-      if 'services' in ansible_facts else [] }}"
+      if not ansible_check_mode and 'services' in ansible_facts else [] }}"
   block:
     - name: Get service facts
       service_facts:
       no_log: "{{ ansible_verbosity < 2 }}"
       when:
+        - not ansible_check_mode
         - not "cryptsetup_services" in storage_skip_checks | d([])
 
     - name: Mask the systemd cryptsetup services
       systemd:
         name: "{{ item }}"
         masked: true
-      # Discovery can open LUKS mappings even in check mode; block auto-activation.
-      check_mode: false
       loop: "{{ storage_cryptsetup_services }}"
 
     - name: Manage the pools and volumes to match the specified state
@@ -161,7 +161,6 @@
       systemd:
         name: "{{ item }}"
         masked: false
-      check_mode: false
       loop: "{{ storage_cryptsetup_services }}"
 
 - name: Show blivet_output
