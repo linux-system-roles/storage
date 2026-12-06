@@ -92,7 +92,8 @@ class CryptsetupMasks(object):
         if self.lock is None:
             # A second role invocation must not borrow a mask which its owner
             # will remove before that second storage transaction finishes.
-            self.lock = open(self.lock_path, 'a')
+            self.lock = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.fcntl(self.lock, fcntl.F_SETFD, fcntl.FD_CLOEXEC)
             fcntl.flock(self.lock, fcntl.LOCK_EX)
         added = []
         for name in sorted(names.union(inferred)):
@@ -147,6 +148,7 @@ class CryptsetupMasks(object):
                     errors.append(str(exc))
         finally:
             if self.lock is not None:
-                self.lock.close()
+                os.close(self.lock)
+                self.lock = None
         if errors:
             raise RuntimeError('; '.join(errors))

@@ -173,6 +173,8 @@ class TestCryptsetupMasks(unittest.TestCase):
     def test_lock_held_until_masks_restored(self):
         guard = self.new_guard()
         guard.protect([self.one])
+        self.assertEqual(os.stat(guard.lock_path).st_mode & 0o077, 0)
+        self.assertTrue(fcntl.fcntl(guard.lock, fcntl.F_GETFD) & fcntl.FD_CLOEXEC)
         with open(guard.lock_path, 'a') as other:
             with self.assertRaises(IOError) as busy:
                 fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -200,7 +202,7 @@ class TestCryptsetupMasks(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             guard.restore()
         self.assertEqual(os.listdir(self.units), [])
-        self.assertTrue(guard.lock.closed)
+        self.assertIsNone(guard.lock)
 
     def test_settle_failure_is_reported_after_restoration(self):
         def fail_settle(args, **kwargs):
