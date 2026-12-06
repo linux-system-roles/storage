@@ -83,6 +83,7 @@
 
 - name: Manage storage devices and check for errors
   vars:
+    # Assisted by OpenCode using model GPT-6.2 Astra
     # rejectattr required because the fix to service_facts is on Ansible > 2.12 only
     # https://github.com/ansible/ansible/pull/75326
     storage_cryptsetup_services: "{{
@@ -90,18 +91,18 @@
       selectattr('name', 'defined') |
       selectattr('status', 'defined') |
       rejectattr('status', 'match', '^not-found$') |
-      rejectattr('status', 'match', '^masked$') |
+      rejectattr('status', 'match', '^masked') |
       rejectattr('status', 'match', '^failed$') |
       map(attribute='name') |
       select('match', '^systemd-cryptsetup@') |
       list
-      if 'services' in ansible_facts else [] }}"
+      if not ansible_check_mode and 'services' in ansible_facts else [] }}"
   block:
     - name: Get service facts
       service_facts:
       no_log: "{{ ansible_verbosity < 2 }}"
       when:
-        - not "services" in ansible_facts
+        - not ansible_check_mode
         - not "cryptsetup_services" in storage_skip_checks | d([])
 
     - name: Mask the systemd cryptsetup services
