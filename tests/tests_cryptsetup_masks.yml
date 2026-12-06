@@ -1,0 +1,126 @@
+---
+# SPDX-License-Identifier: MIT
+# Assisted by OpenCode using model GPT-6.2 Astra
+- name: Manage storage alongside a locally installed cryptsetup instance
+  hosts: all
+  become: true
+  vars:
+    __storage_min_size: '1g'
+    __storage_max_return: 1
+    storage_test_plain_volume:
+      name: test_disk
+      type: disk
+      disks: "{{ unused_disks }}"
+      fs_type: ext4
+    storage_test_encrypted_volume: "{{ storage_test_plain_volume | combine(storage_test_encryption) }}"
+    storage_test_encryption:
+      encryption: true
+      encryption_password: disposable-test-passphrase
+  tasks:
+    - name: Require systemd for this test
+      ansible.builtin.meta: end_host
+      when: ansible_facts['service_mgr'] != 'systemd'
+
+    - name: Prepare the role and find an unused disk
+      ansible.builtin.include_tasks: tasks/setup.yml
+
+    - name: Exercise an unrelated locally installed service
+      block:
+        - name: Reserve a unique cryptsetup instance file
+          ansible.builtin.tempfile:
+            path: /etc/systemd/system
+            prefix: systemd-cryptsetup@lsrtest
+            suffix: .service
+          register: storage_test_cryptsetup_unit
+
+        # A persistent mask of this unrelated instance would fail with EEXIST.
+        - name: Install an independent service with no boot dependencies
+          ansible.builtin.copy:
+            dest: "{{ storage_test_cryptsetup_unit.path }}"
+            mode: "0644"
+            content: |
+              [Service]
+              Type=oneshot
+              ExecStart=/bin/true
+
+        - name: Load the independent unit
+          ansible.builtin.systemd:
+            daemon_reload: true
+
+        - name: Manage and recheck a plain disk while the unit exists
+          ansible.builtin.include_tasks:
+            file: tasks/run_role_with_clear_facts.yml
+            apply:
+              check_mode: "{{ storage_test_preview }}"
+          loop: [false, true, false]
+          loop_control:
+            loop_var: storage_test_preview
+          vars:
+            storage_udevadm_trigger: true
+            storage_volumes: ["{{ storage_test_plain_volume }}"]
+
+        - name: Require a converged storage configuration
+          ansible.builtin.assert:
+            that: not blivet_output.changed
+
+        - name: Replace the disposable filesystem with an encrypted filesystem
+          ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            storage_safe_mode: false
+            storage_volumes: ["{{ storage_test_encrypted_volume }}"]
+
+        - name: Get the unit name for the newly configured mapper
+          ansible.builtin.command:
+            argv:
+              - systemd-escape
+              - --template=systemd-cryptsetup@.service
+              - --
+              - "{{ blivet_output.volumes[0]._device | basename }}"
+          register: storage_test_managed_unit
+          changed_when: false
+
+        - name: Change the label on the encrypted filesystem
+          ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            storage_udevadm_trigger: true
+            storage_volumes: ["{{ storage_test_encrypted_volume | combine({'fs_label': 'lsrmasktest'}) }}"]
+
+        - name: Read the resulting label from the mapper
+          ansible.builtin.command:
+            argv: [blkid, -s, LABEL, -o, value, "{{ blivet_output.volumes[0]._device }}"]
+          changed_when: false
+          register: storage_test_label
+
+        - name: Check for a leftover runtime mask
+          ansible.builtin.stat:
+            path: "/run/systemd/system/{{ storage_test_managed_unit.stdout }}"
+          register: storage_test_mask
+
+        - name: Require the requested change and successful mask cleanup
+          ansible.builtin.assert:
+            that:
+              - storage_test_label.stdout == 'lsrmasktest'
+              - not storage_test_mask.stat.exists
+      always:
+        - name: Remove the test unit
+          ansible.builtin.file:
+            path: "{{ storage_test_cryptsetup_unit.path }}"
+            state: absent
+          when: storage_test_cryptsetup_unit.path is defined
+          tags: tests::cleanup
+
+        - name: Reload the manager after removing the unit
+          ansible.builtin.systemd:
+            daemon_reload: true
+          tags: tests::cleanup
+
+        - name: Remove the test filesystem
+          ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+          vars:
+            storage_safe_mode: false
+            storage_volumes:
+              - name: test_disk
+                type: disk
+                disks: "{{ unused_disks }}"
+                state: absent
+          tags: tests::cleanup

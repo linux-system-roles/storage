@@ -82,34 +82,7 @@
   when: __storage_manage_stratis
 
 - name: Manage storage devices and check for errors
-  vars:
-    # rejectattr required because the fix to service_facts is on Ansible > 2.12 only
-    # https://github.com/ansible/ansible/pull/75326
-    storage_cryptsetup_services: "{{
-      ansible_facts.services.values() |
-      selectattr('name', 'defined') |
-      selectattr('status', 'defined') |
-      rejectattr('status', 'match', '^not-found$') |
-      rejectattr('status', 'match', '^masked$') |
-      rejectattr('status', 'match', '^failed$') |
-      map(attribute='name') |
-      select('match', '^systemd-cryptsetup@') |
-      list
-      if 'services' in ansible_facts else [] }}"
   block:
-    - name: Get service facts
-      service_facts:
-      no_log: "{{ ansible_verbosity < 2 }}"
-      when:
-        - not "services" in ansible_facts
-        - not "cryptsetup_services" in storage_skip_checks | d([])
-
-    - name: Mask the systemd cryptsetup services
-      systemd:
-        name: "{{ item }}"
-        masked: true
-      loop: "{{ storage_cryptsetup_services }}"
-
     - name: Manage the pools and volumes to match the specified state
       blivet:
         pools: "{{ storage_pools | default([]) }}"
@@ -124,14 +97,10 @@
         # yamllint enable rule:line-length
         uses_kmod_kvdo: "{{ __storage_uses_kmod_kvdo }}"
         destroy_partition_device: "{{ storage_destroy_partition_device }}"
+        # Assisted by OpenCode using model GPT-6.2 Astra
+        manage_cryptsetup: "{{ 'cryptsetup_services' not in storage_skip_checks | d([]) }}"
+        udevadm_trigger: "{{ storage_udevadm_trigger | d(false) }}"
       register: blivet_output
-
-    - name: Workaround for udev issue on some platforms
-      command: udevadm trigger --subsystem-match=block
-      changed_when: false
-      when:
-        - storage_udevadm_trigger | d(false)
-        - blivet_output is changed
 
     - name: Check if /etc/fstab is present
       stat:
@@ -155,12 +124,6 @@
     - name: Failed message
       fail:
         msg: "{{ ansible_failed_result }}"
-  always:
-    - name: Unmask the systemd cryptsetup services
-      systemd:
-        name: "{{ item }}"
-        masked: false
-      loop: "{{ storage_cryptsetup_services }}"
 
 - name: Show blivet_output
   debug:
