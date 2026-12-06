@@ -48,9 +48,9 @@ argument_specs:
         type: bool
         default: false
         description: >
-          Whether to use udevadm trigger to cause udev changes
-          to take effect immediately. May help on some platforms
-          with udev issues.
+          Whether to retrigger udev on affected block devices
+          after committing storage changes. May help on some
+          platforms with udev issues.
       storage_volumes:
         type: list
         elements: dict
