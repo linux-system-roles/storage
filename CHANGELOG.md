@@ -1,6 +1,15 @@
 Changelog
 =========
 
+[1.23.1] - 2026-12-08
+--------------------
+
+### Other Changes
+
+- refactor: Replace null placeholders with argument_specs validation (#704)
+- ci: bump github/codeql-action from 4.39.3 to 4.39.5 in the all-actions group (#705)
+- refactor: replace raw types with str for size and cache_size (#706)
+
 [1.23.0] - 2026-11-23
 --------------------
 
