@@ -8,6 +8,20 @@ __metaclass__ = type
 import errno
 import fcntl
 import os
+import shutil
+import sys
+import tempfile
+
+
+def _device_id(device):
+    # Blivet 3.9 added device_id; older releases expose the block device path.
+    return getattr(device, 'device_id', None) or device.path
+
+
+def _backing_ids(device):
+    if device is not None:
+        return _device_id(device), {_device_id(parent) for parent in device.ancestors}
+    return None
 
 
 class CryptsetupMasks(object):
@@ -21,6 +35,7 @@ class CryptsetupMasks(object):
         self.run_program = run_program
         self.entries = []
         self.owned = {}
+        self.private_dir = None
         self.lock = None
         if self.enabled and os.path.exists(self.crypttab):
             with open(self.crypttab) as stream:
@@ -28,9 +43,7 @@ class CryptsetupMasks(object):
                     fields = line.split()
                     if len(fields) >= 2 and not fields[0].startswith('#'):
                         name, source = fields[:2]
-                        # Remember the original identity even when a planned
-                        # destroy action subsequently removes it from the tree.
-                        self.entries.append((name, source, tree.resolve_device(source)))
+                        self.entries.append((name, source, _backing_ids(tree.resolve_device(source))))
 
     def _command(self, args):
         rc, output = self.run_program(args, stderr_to_stdout=True)
@@ -51,7 +64,7 @@ class CryptsetupMasks(object):
             raise RuntimeError("cannot determine state of %s: %s" % (unit, output.strip()))
         return props['LoadState']
 
-    def _uses_backing_device(self, unit, devices):
+    def _uses_backing_device(self, unit, device_ids):
         # A default Blivet mapper name may also be the name of a local unit
         # for another disk. For units outside crypttab, verify the dependency.
         output = self._command(['systemctl', 'show', '-p', 'BindsTo', '-p', 'Requires', unit])
@@ -61,9 +74,31 @@ class CryptsetupMasks(object):
                 dependency = value.strip('"').replace('\\\\', '\\')
                 if dependency.startswith('dev-') and dependency.endswith('.device'):
                     path = self._command(['systemd-escape', '--unescape', '--path', '--', dependency[:-7]])
-                    if self.tree.resolve_device(path) in devices:
+                    device = self.tree.resolve_device(path)
+                    if device is not None and _device_id(device) in device_ids:
                         return True
         return False
+
+    def _install_mask(self, unit):
+        if self.private_dir is None:
+            self.private_dir = tempfile.mkdtemp(prefix='.lsr-cryptsetup-', dir=self.unit_dir)
+            os.symlink('/dev/null', os.path.join(self.private_dir, 'mask'))
+        # Pin the inode until restore. Publish the symlink itself without
+        # following /dev/null or replacing a destination that appeared meanwhile.
+        source = os.path.join(self.private_dir, 'mask')
+        created = os.lstat(source)
+        path = os.path.join(self.unit_dir, unit)
+        try:
+            if sys.version_info[0] == 2:
+                os.link(source, path)  # Python 2 calls Linux link(2), which never follows the source.
+            else:
+                os.link(source, path, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno == errno.EEXIST and self._state(unit) == 'masked':
+                return False
+            raise
+        self.owned[unit] = created
+        return True
 
     def protect(self, devices):
         if not self.enabled or not devices:
@@ -72,11 +107,18 @@ class CryptsetupMasks(object):
         # Compare actual ancestors in either direction, not common disks:
         # changing one LV does not mean changing its siblings in the same VG.
         touched = set(devices)
+        touched_ids = {_device_id(dev) for dev in touched}
         ancestors = {parent for dev in touched for parent in dev.ancestors}
+        ancestor_ids = {_device_id(dev) for dev in ancestors}
         names = set()
         for name, source, original in self.entries:
-            backing = original or self.tree.resolve_device(source)
-            if backing is not None and (backing in ancestors or touched.intersection(backing.ancestors)):
+            # A reset rebuilds the objects; a planned destroy can remove the
+            # source entirely. Use the current ancestry when available.
+            backing = _backing_ids(self.tree.resolve_device(source)) or original
+            if backing is None:
+                continue
+            backing_id, backing_ancestors = backing
+            if backing_id in ancestor_ids or not touched_ids.isdisjoint(backing_ancestors):
                 names.add(name)
         # Also recognize units for existing LUKS formats discovered by Blivet
         # even if they were configured outside /etc/crypttab.
@@ -85,7 +127,7 @@ class CryptsetupMasks(object):
         for dev in ancestors:
             fmt = dev.original_format
             if fmt.type == 'luks' and fmt.exists and fmt.map_name and fmt.map_name not in configured_names:
-                inferred.setdefault(fmt.map_name, set()).add(dev)
+                inferred.setdefault(fmt.map_name, set()).add(_device_id(dev))
         if not names and not inferred:
             return
 
@@ -97,7 +139,9 @@ class CryptsetupMasks(object):
             fcntl.flock(self.lock, fcntl.LOCK_EX)
         added = []
         for name in sorted(names.union(inferred)):
-            unit = self._command(['systemd-escape', '--template=systemd-cryptsetup@.service', '--', name])
+            # systemd 219 rejects --template for systemd-cryptsetup@.service.
+            instance = self._command(['systemd-escape', '--', name])
+            unit = 'systemd-cryptsetup@%s.service' % instance
             if unit in self.owned:
                 continue
             state = self._state(unit)
@@ -107,16 +151,8 @@ class CryptsetupMasks(object):
                 continue
             if name in inferred and (state == 'not-found' or not self._uses_backing_device(unit, inferred[name])):
                 continue
-            path = os.path.join(self.unit_dir, unit)
-            # Atomic, no --force: never replace an administrator's file.
-            try:
-                os.symlink('/dev/null', path)
-            except OSError as exc:
-                if exc.errno == errno.EEXIST and self._state(unit) == 'masked':
-                    continue
-                raise
-            self.owned[unit] = os.lstat(path)
-            added.append(unit)
+            if self._install_mask(unit):
+                added.append(unit)
         if added:
             self._command(['systemctl', 'daemon-reload'])
             for unit in added:
@@ -147,6 +183,13 @@ class CryptsetupMasks(object):
                 except Exception as exc:
                     errors.append(str(exc))
         finally:
+            if self.private_dir is not None:
+                try:
+                    shutil.rmtree(self.private_dir)
+                except OSError as exc:
+                    errors.append(str(exc))
+                self.private_dir = None
+            self.owned.clear()
             if self.lock is not None:
                 os.close(self.lock)
                 self.lock = None

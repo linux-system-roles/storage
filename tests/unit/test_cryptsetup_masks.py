@@ -5,6 +5,7 @@ import errno
 import fcntl
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 
@@ -17,7 +18,8 @@ from ansible.module_utils.storage_lsr.cryptsetup import CryptsetupMasks
 
 
 class Device(object):
-    def __init__(self, parents=(), map_name=None):
+    def __init__(self, name, parents=(), map_name=None):
+        self.path = '/dev/' + name
         self.ancestors = set([self])
         for parent in parents:
             self.ancestors.update(parent.ancestors)
@@ -37,9 +39,9 @@ class TestCryptsetupMasks(unittest.TestCase):
                                     lock_path=os.path.join(directory, 'lock'))
         paths.start()
         self.addCleanup(paths.stop)
-        self.pool = Device()
-        self.one = Device([self.pool], 'one')
-        self.two = Device([self.pool])
+        self.pool = Device('pool')
+        self.one = Device('pool/one', [self.pool], 'one')
+        self.two = Device('pool/two', [self.pool])
         self.raw = {'UUID=one': self.one, '/dev/vg/two': self.two}
         self.tree = mock.Mock()
         self.tree.resolve_device.side_effect = self.raw.get
@@ -60,7 +62,8 @@ class TestCryptsetupMasks(unittest.TestCase):
             if '--unescape' in args:
                 self.assertEqual(args[-1], r'dev-disk-by\x2duuid-source')
                 return 0, '/dev/disk/by-uuid/source'
-            return 0, 'systemd-cryptsetup@' + args[-1] + '.service\n'
+            self.assertEqual(args[:-1], ['systemd-escape', '--'])
+            return 0, args[-1].replace('-', r'\x2d') + '\n'
         if 'BindsTo' in args:
             return 0, 'BindsTo="dev-disk-by\\\\x2duuid-source.device"\nRequires=-.mount'
         if args[1] == 'daemon-reload':
@@ -75,9 +78,9 @@ class TestCryptsetupMasks(unittest.TestCase):
     def test_siblings_actions_and_disappearing_devices(self):
         guard = self.new_guard()
         self.raw.clear()
-        guard.protect([Device([self.pool])])
+        guard.protect([Device('pool/sibling', [self.pool])])
         self.assertFalse(self.run_program.called)
-        guard.protect([Device([self.one])])
+        guard.protect([Device('mapper/one', [self.one])])
         self.assertEqual(os.readlink(self.path('one')), '/dev/null')
         self.assertFalse(os.path.lexists(self.path('two')))
         guard.protect([self.one])
@@ -97,6 +100,28 @@ class TestCryptsetupMasks(unittest.TestCase):
         self.assertTrue(os.path.islink(self.path('two')))
         guard.restore()
 
+    def test_reset_followed_by_planned_removal(self):
+        self.pool.device_id = 'LVM-pool'
+        guard = self.new_guard()
+        rebuilt_pool = Device('new-alias')
+        rebuilt_pool.device_id = self.pool.device_id
+        self.raw.clear()
+        guard.protect([rebuilt_pool])
+        self.assertTrue(os.path.islink(self.path('one')))
+        self.assertTrue(os.path.islink(self.path('two')))
+        guard.restore()
+
+    def test_reset_uses_current_ancestry(self):
+        guard = self.new_guard()
+        new_pool = Device('other-pool')
+        self.raw['/dev/vg/two'] = Device('pool/two', [new_pool])
+        guard.protect([Device('pool')])
+        self.assertTrue(os.path.islink(self.path('one')))
+        self.assertFalse(os.path.lexists(self.path('two')))
+        guard.protect([new_pool])
+        self.assertTrue(os.path.islink(self.path('two')))
+        guard.restore()
+
     def test_explicit_foreign_name_takes_precedence_over_a_blivet_default(self):
         self.one.original_format.map_name = 'two'
         guard = self.new_guard()
@@ -106,18 +131,18 @@ class TestCryptsetupMasks(unittest.TestCase):
         guard.restore()
 
     def test_unlisted_unit_matches_its_backing_device(self):
-        device = Device([self.pool], 'kernel-configured')
+        device = Device('outside', [self.pool], 'kernel-configured')
         self.raw['/dev/disk/by-uuid/source'] = device
         guard = self.new_guard()
         guard.protect([device])
-        self.assertTrue(os.path.islink(self.path('kernel-configured')))
+        self.assertTrue(os.path.islink(self.path(r'kernel\x2dconfigured')))
         guard.restore()
 
     def test_unlisted_unit_named_for_another_disk(self):
         self.raw['/dev/disk/by-uuid/source'] = self.two
         guard = self.new_guard()
-        guard.protect([Device([self.pool], 'looks-managed')])
-        self.assertFalse(os.path.lexists(self.path('looks-managed')))
+        guard.protect([Device('outside', [self.pool], 'looks-managed')])
+        self.assertFalse(os.path.lexists(self.path(r'looks\x2dmanaged')))
         guard.restore()
 
     def test_disabled_guard_and_non_systemd(self):
@@ -147,9 +172,9 @@ class TestCryptsetupMasks(unittest.TestCase):
             return self.command(args, **kwargs)
         self.run_program.side_effect = absent_until_masked
         guard = self.new_guard()
-        guard.protect([self.one, Device([self.pool], 'no-such-unit')])
+        guard.protect([self.one, Device('outside', [self.pool], 'no-such-unit')])
         self.assertTrue(os.path.islink(self.path('one')))
-        self.assertFalse(os.path.lexists(self.path('no-such-unit')))
+        self.assertFalse(os.path.lexists(self.path(r'no\x2dsuch\x2dunit')))
         guard.restore()
 
     def test_partial_failure_does_not_remove_existing_unit(self):
@@ -169,6 +194,23 @@ class TestCryptsetupMasks(unittest.TestCase):
         os.symlink('/dev/null', self.path('one'))
         guard.restore()
         self.assertTrue(os.path.islink(self.path('one')))
+
+    def test_mask_replaced_during_publication_is_not_owned(self):
+        link = os.link
+
+        def publish_and_replace(source, dest, **kwargs):
+            if sys.version_info[0] >= 3:
+                self.assertIs(kwargs.get('follow_symlinks'), False)
+            link(source, dest, **kwargs)
+            os.unlink(dest)
+            os.symlink('/dev/null', dest)
+
+        guard = self.new_guard()
+        with mock.patch.object(os, 'link', side_effect=publish_and_replace):
+            guard.protect([self.one])
+        guard.restore()
+        self.assertEqual(os.listdir(self.units), [os.path.basename(self.path('one'))])
+        self.assertEqual(os.readlink(self.path('one')), '/dev/null')
 
     def test_lock_held_until_masks_restored(self):
         guard = self.new_guard()

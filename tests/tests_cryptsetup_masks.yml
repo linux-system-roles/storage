@@ -16,10 +16,17 @@
     storage_test_encryption:
       encryption: true
       encryption_password: disposable-test-passphrase
+    storage_test_managed_unit: "systemd-cryptsetup@{{ storage_test_instance.stdout }}.service"
   tasks:
+    - name: Gather the service manager if fact gathering was disabled
+      ansible.builtin.setup:
+        gather_subset: ['!all', '!min', service_mgr]
+      when: ansible_facts['service_mgr'] is not defined
+
     - name: Require systemd for this test
       ansible.builtin.meta: end_host
-      when: ansible_facts['service_mgr'] != 'systemd'
+      # Ansible 2.9 evaluates meta tasks even when the NVMe play is skipped by tag.
+      when: ansible_facts['service_mgr'] | default('') != 'systemd'
 
     - name: Prepare the role and find an unused disk
       ansible.builtin.include_tasks: tasks/setup.yml
@@ -69,14 +76,13 @@
             storage_safe_mode: false
             storage_volumes: ["{{ storage_test_encrypted_volume }}"]
 
-        - name: Get the unit name for the newly configured mapper
+        - name: Escape the instance name for the newly configured mapper
           ansible.builtin.command:
             argv:
               - systemd-escape
-              - --template=systemd-cryptsetup@.service
               - --
               - "{{ blivet_output.volumes[0]._device | basename }}"
-          register: storage_test_managed_unit
+          register: storage_test_instance
           changed_when: false
 
         - name: Change the label on the encrypted filesystem
@@ -93,7 +99,7 @@
 
         - name: Check for a leftover runtime mask
           ansible.builtin.stat:
-            path: "/run/systemd/system/{{ storage_test_managed_unit.stdout }}"
+            path: "/run/systemd/system/{{ storage_test_managed_unit }}"
           register: storage_test_mask
 
         - name: Require the requested change and successful mask cleanup
@@ -101,7 +107,44 @@
             that:
               - storage_test_label.stdout == 'lsrmasktest'
               - not storage_test_mask.stat.exists
+
+        # A local instance takes precedence over a temporary mask in /run.
+        # ln without -f only creates the fixture if the name is unused.
+        - name: Shadow the managed instance with a local service
+          ansible.builtin.command:
+            argv: [ln, "{{ storage_test_cryptsetup_unit.path }}", "/etc/systemd/system/{{ storage_test_managed_unit }}"]
+          register: storage_test_shadow
+          changed_when: storage_test_shadow.rc == 0
+
+        - name: Load the local instance
+          ansible.builtin.systemd:
+            daemon_reload: true
+
+        - name: Require relabeling to fail when the mask cannot take effect
+          ansible.builtin.include_tasks: verify-role-failed.yml
+          vars:
+            __storage_failed_regex: >-
+              ^runtime mask did not take effect for {{ storage_test_managed_unit | regex_escape }}$
+            __storage_failed_msg: The role did not report the ineffective mask.
+            __storage_failed_params:
+              storage_volumes: ["{{ storage_test_encrypted_volume | combine({'fs_label': 'unreachable'}) }}"]
+
+        - name: Inspect the runtime mask after the failed role invocation
+          ansible.builtin.stat:
+            path: "/run/systemd/system/{{ storage_test_managed_unit }}"
+          register: storage_test_failed_mask
+
+        - name: Require the failed invocation to remove its mask
+          ansible.builtin.assert:
+            that: not storage_test_failed_mask.stat.exists
       always:
+        - name: Remove the local instance created for the failure test
+          ansible.builtin.file:
+            path: "/etc/systemd/system/{{ storage_test_managed_unit }}"
+            state: absent
+          when: storage_test_shadow.rc | default(1) == 0
+          tags: tests::cleanup
+
         - name: Remove the test unit
           ansible.builtin.file:
             path: "{{ storage_test_cryptsetup_unit.path }}"
