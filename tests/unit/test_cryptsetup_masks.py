@@ -5,6 +5,7 @@ import errno
 import fcntl
 import os
 import shutil
+import stat
 import sys
 import tempfile
 import unittest
@@ -43,6 +44,7 @@ class TestCryptsetupMasks(unittest.TestCase):
         self.one = Device('pool/one', [self.pool], 'one')
         self.two = Device('pool/two', [self.pool])
         self.raw = {'UUID=one': self.one, '/dev/vg/two': self.two}
+        self.unit_source = '/dev/disk/by-uuid/source'
         self.tree = mock.Mock()
         self.tree.resolve_device.side_effect = self.raw.get
         self.run_program = mock.Mock(side_effect=self.command)
@@ -61,7 +63,7 @@ class TestCryptsetupMasks(unittest.TestCase):
         if args[0] == 'systemd-escape':
             if '--unescape' in args:
                 self.assertEqual(args[-1], r'dev-disk-by\x2duuid-source')
-                return 0, '/dev/disk/by-uuid/source'
+                return 0, self.unit_source
             self.assertEqual(args[:-1], ['systemd-escape', '--'])
             return 0, args[-1].replace('-', r'\x2d') + '\n'
         if 'BindsTo' in args:
@@ -132,14 +134,49 @@ class TestCryptsetupMasks(unittest.TestCase):
 
     def test_unlisted_unit_matches_its_backing_device(self):
         device = Device('outside', [self.pool], 'kernel-configured')
-        self.raw['/dev/disk/by-uuid/source'] = device
+        self.raw[self.unit_source] = device
         guard = self.new_guard()
         guard.protect([device])
         self.assertTrue(os.path.islink(self.path(r'kernel\x2dconfigured')))
         guard.restore()
 
+    def test_unlisted_unit_after_planned_removal(self):
+        target = Device('pool/target', [self.pool], 'target')
+        sibling = Device('pool/sibling', [self.pool], 'sibling')
+        self.raw[self.unit_source] = target
+        guard = self.new_guard()
+        self.addCleanup(guard.restore)
+        del self.raw[self.unit_source]
+
+        # Both units depend on the target LV. Planning removed it from Blivet,
+        # but its UUID link and LV path still identify the same block device.
+        numbers = {self.unit_source: os.makedev(253, 1), target.path: os.makedev(253, 1),
+                   sibling.path: os.makedev(253, 2)}
+        real_stat = os.stat
+
+        def stat_device(path, *args, **kwargs):
+            if path in numbers:
+                return mock.Mock(st_mode=stat.S_IFBLK, st_rdev=numbers[path])
+            return real_stat(path, *args, **kwargs)
+
+        with mock.patch.object(os, 'stat', side_effect=stat_device):
+            guard.protect([target, sibling])
+        self.assertTrue(os.path.islink(self.path('target')))
+        self.assertFalse(os.path.lexists(self.path('sibling')))
+
+    def test_unlisted_unit_needs_an_identifiable_block_device(self):
+        device = Device('outside', [self.pool], 'outside')
+        device.path = os.path.join(self.units, 'not-a-block-device')
+        self.unit_source = device.path
+        guard = self.new_guard()
+        self.addCleanup(guard.restore)
+        guard.protect([device])  # Missing node.
+        with open(device.path, 'w'):
+            guard.protect([device])  # Regular file.
+        self.assertFalse(os.path.lexists(self.path('outside')))
+
     def test_unlisted_unit_named_for_another_disk(self):
-        self.raw['/dev/disk/by-uuid/source'] = self.two
+        self.raw[self.unit_source] = self.two
         guard = self.new_guard()
         guard.protect([Device('outside', [self.pool], 'looks-managed')])
         self.assertFalse(os.path.lexists(self.path(r'looks\x2dmanaged')))

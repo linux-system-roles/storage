@@ -9,6 +9,7 @@ import errno
 import fcntl
 import os
 import shutil
+import stat
 import sys
 import tempfile
 
@@ -22,6 +23,16 @@ def _backing_ids(device):
     if device is not None:
         return _device_id(device), {_device_id(parent) for parent in device.ancestors}
     return None
+
+
+def _block_device_number(path):
+    try:
+        info = os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    return info.st_rdev if stat.S_ISBLK(info.st_mode) else None
 
 
 class CryptsetupMasks(object):
@@ -64,7 +75,19 @@ class CryptsetupMasks(object):
             raise RuntimeError("cannot determine state of %s: %s" % (unit, output.strip()))
         return props['LoadState']
 
-    def _uses_backing_device(self, unit, device_ids):
+    def _matches_backing_device(self, path, backing_devices):
+        device = self.tree.resolve_device(path)
+        if device is not None:
+            device_id = _device_id(device)
+            return any(_device_id(backing) == device_id for backing in backing_devices)
+
+        # A planned destroy removes the LV from Blivet before it removes the
+        # block device. The unit and the LV may refer to different /dev aliases.
+        number = _block_device_number(path)
+        return number is not None and any(
+            _block_device_number(backing.path) == number for backing in backing_devices)
+
+    def _uses_backing_device(self, unit, backing_devices):
         # A default Blivet mapper name may also be the name of a local unit
         # for another disk. For units outside crypttab, verify the dependency.
         output = self._command(['systemctl', 'show', '-p', 'BindsTo', '-p', 'Requires', unit])
@@ -74,8 +97,7 @@ class CryptsetupMasks(object):
                 dependency = value.strip('"').replace('\\\\', '\\')
                 if dependency.startswith('dev-') and dependency.endswith('.device'):
                     path = self._command(['systemd-escape', '--unescape', '--path', '--', dependency[:-7]])
-                    device = self.tree.resolve_device(path)
-                    if device is not None and _device_id(device) in device_ids:
+                    if self._matches_backing_device(path, backing_devices):
                         return True
         return False
 
@@ -127,7 +149,7 @@ class CryptsetupMasks(object):
         for dev in ancestors:
             fmt = dev.original_format
             if fmt.type == 'luks' and fmt.exists and fmt.map_name and fmt.map_name not in configured_names:
-                inferred.setdefault(fmt.map_name, set()).add(_device_id(dev))
+                inferred.setdefault(fmt.map_name, set()).add(dev)
         if not names and not inferred:
             return
 
