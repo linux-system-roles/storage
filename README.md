@@ -193,7 +193,14 @@ variables:
 
 - `size`
 
-  The `size` specifies the size of the file system. The format for this is intended to
+  The `size` specifies the size of the volume. For an encrypted volume, this
+  includes the encryption metadata; the usable file system is smaller.
+  Creation and resizing use the same backing-volume size.
+  Before resizing an existing LUKS mapping, the role checks that Blivet's
+  assumed data offset matches the on-disk value. When `size` is specified,
+  a mapping that does not span the available payload is reported even if the
+  backing volume is already at the requested size.
+  The format for this is intended to
   be human-readable, e.g.: "10g", "50 GiB". The size of LVM volumes can be specified as a
   percentage of the pool/VG size, eg: "50%" as of v1.4.2.
 
@@ -295,6 +302,24 @@ variables:
   __WARNING__: Toggling encryption for a volume is a destructive operation, meaning
               all data on that volume will be removed as part of the process of
               adding/removing the encryption layer.
+
+  Providing a passphrase or key file lets the role reopen a closed encrypted
+  volume to inspect its existing filesystem. In check mode, mappings opened for
+  this inspection are closed again before the module returns, including on
+  failure. Mappings that were already open are left open. Check mode does not
+  mount or reformat the filesystem. Failure to close a temporary mapping is
+  reported as an error.
+
+  Check mode does not mask or unmask cryptsetup services. A temporary udev rule
+  keeps systemd from activating consumers of the specific mapper opened for inspection.
+  In normal mode the role temporarily masks discovered cryptsetup services.
+  Services already masked (persistently or at runtime) are left masked.
+  If the play is killed before cleanup, units masked by that run can remain masked.
+
+  When reopening, an unambiguous existing `/etc/crypttab` entry supplies the mapper
+  name. Conflicting or occupied names cause an error; already-open mappings keep
+  their names. Reopening does not rewrite crypttab or change LUKS keys or options.
+  Swap on a mapping opened only for check-mode inspection is not activated.
 
 - `encryption_password`
 
@@ -455,6 +480,43 @@ based on the system and disk size.
           fs_label: images
 
 ```
+
+### Inspect an existing encrypted volume
+
+This example checks an existing encrypted LV using a passphrase supplied by an
+encrypted variable file (for example, Ansible Vault). No plaintext passphrase is
+stored in the playbook. Alternatively, replace `encryption_password` with
+`encryption_key: /root/existing-volume.key`; the key file must already exist on
+the managed host.
+
+```yaml
+- name: Check an existing encrypted volume
+  hosts: storage_hosts
+  check_mode: true
+  vars:
+    storage_safe_mode: true
+    storage_pools:
+      - name: app
+        type: lvm
+        volumes:
+          - name: secret
+            encryption: true
+            encryption_password: "{{ vault_existing_volume_passphrase }}"
+            mount_point: /srv/secret
+  tasks:
+    - name: Inspect storage without logging credential-bearing results
+      include_role:
+        name: linux-system-roles.storage
+        apply:
+          no_log: true
+      no_log: true
+```
+
+Check mode can temporarily open the closed mapping to inspect its existing
+filesystem, but closes that temporary mapping before returning, even on failure.
+It does not mount or reformat the filesystem. A mapping that was already open
+stays open. Omitting `check_mode: true` applies the declaration normally and leaves
+the declared encrypted volume open and mounted.
 
 ## rpm-ostree
 
