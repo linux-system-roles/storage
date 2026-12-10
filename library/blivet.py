@@ -1,4 +1,5 @@
 #!/usr/bin/python
+# Assisted by OpenCode using model GPT-6.1 Sol
 from __future__ import absolute_import, division, print_function
 
 __metaclass__ = type
@@ -123,6 +124,10 @@ options:
                     encryption_luks_version:
                         description: encryption_luks_version
                         type: str
+                    encryption_luks_final_state:
+                        description: Runtime state of the LUKS mapping and mount after the role runs.
+                        type: str
+                        choices: [preserve, open, mounted, closed]
                     encryption_password:
                         description: encryption_password
                         type: str
@@ -251,6 +256,10 @@ options:
                 description: encryption_password
                 type: str
                 required: false
+            encryption_luks_final_state:
+                description: Runtime state of the LUKS mapping and mount after the role runs.
+                type: str
+                choices: [preserve, open, mounted, closed]
             fs_create_options:
                 description: fs_create_options
                 type: str
@@ -417,8 +426,11 @@ volumes:
 '''
 
 import copy
+import errno
 import logging
 import os
+import shutil
+import tempfile
 import traceback
 import inspect
 import re
@@ -432,16 +444,17 @@ try:
     from blivet3.callbacks import callbacks
     from blivet3 import devicelibs
     from blivet3 import devices
+    from blivet3 import udev
     from blivet3.deviceaction import ActionConfigureFormat, ActionResizeFormat, ActionAddMember, ActionRemoveMember
     from blivet3.devicefactory import DEFAULT_THPOOL_RESERVE
-    from blivet3.errors import RaidError
+    from blivet3.errors import LUKSError, RaidError
     from blivet3.flags import flags as blivet_flags
     from blivet3.formats import fslib, get_format
+    from blivet3.mounts import mounts_cache
     from blivet3.partitioning import do_partitioning, parted
     from blivet3.size import Size
     from blivet3.static_data.lvm_info import pvs_info
-    from blivet3.udev import trigger
-    from blivet3.util import set_up_logging
+    from blivet3.util import get_sysfs_attr, set_up_logging
     BLIVET_PACKAGE = 'blivet3'
 except ImportError:
     LIB_IMP_ERR3 = traceback.format_exc()
@@ -450,16 +463,17 @@ except ImportError:
         from blivet.callbacks import callbacks
         from blivet import devicelibs
         from blivet import devices
+        from blivet import udev
         from blivet.deviceaction import ActionConfigureFormat, ActionResizeFormat, ActionAddMember, ActionRemoveMember
         from blivet.devicefactory import DEFAULT_THPOOL_RESERVE
-        from blivet.errors import RaidError
+        from blivet.errors import LUKSError, RaidError
         from blivet.flags import flags as blivet_flags
         from blivet.formats import fslib, get_format
+        from blivet.mounts import mounts_cache
         from blivet.partitioning import do_partitioning, parted
         from blivet.size import Size
         from blivet.static_data.lvm_info import pvs_info
-        from blivet.udev import trigger
-        from blivet.util import set_up_logging
+        from blivet.util import get_sysfs_attr, set_up_logging
         BLIVET_PACKAGE = 'blivet'
     except ImportError:
         LIB_IMP_ERR = traceback.format_exc()
@@ -473,7 +487,10 @@ except ImportError:
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.storage_lsr.argument_validator import validate_parameters
 
+BlockDev = None
 if BLIVET_PACKAGE:
+    from gi.repository import BlockDev, GLib  # pylint: disable=import-error
+
     blivet_flags.debug = True
     blivet_flags.allow_online_fs_resize = True
     blivet_flags.gfs2 = True
@@ -488,11 +505,15 @@ if BLIVET_PACKAGE:
 
 
 MAX_TRIM_PERCENT = 2
+LUKS_FINAL_STATES = ['preserve', 'open', 'mounted', 'closed']
 
 use_partitions = None  # create partitions on pool backing device disks?
 destroy_partition_device = None  # destroy partition backing devices when removing pools?
 disklabel_type = None  # user-specified disklabel type
 safe_mode = None       # do not remove any existing devices or formatting
+check_mode = False
+temporary_luks_formats = []
+temporary_luks_udev = None
 pool_defaults = dict()
 volume_defaults = dict()
 
@@ -528,6 +549,95 @@ class BlivetAnsibleError(Exception):
     pass
 
 
+# Assisted by OpenCode using model GPT-6.2 Astra
+class CheckModeLUKSUdev(object):
+    """Keep systemd from starting consumers of mappings opened only for inspection."""
+
+    rules_dir = '/run/udev/rules.d'
+    systemd_dir = '/run/systemd/system'
+
+    def __init__(self, module):
+        self.module = module
+        self.directory = None
+        self.dir_fd = None
+        self.rule = None
+
+    def _reload(self):
+        rc, _unused, err = self.module.run_command(['udevadm', 'control', '--reload-rules'])
+        if rc:
+            raise BlivetAnsibleError("failed to reload temporary LUKS udev rule: %s" % err)
+
+    def protect(self, name):
+        if not os.path.isdir(self.systemd_dir):
+            return
+        if not name or '/' in name or '\x00' in name:
+            raise BlivetAnsibleError("invalid temporary LUKS mapping name")
+
+        if self.directory is None:
+            try:
+                os.mkdir(self.rules_dir, 0o755)
+            except OSError as e:
+                if e.errno != errno.EEXIST:
+                    raise
+            self.directory = tempfile.mkdtemp(prefix='99-zz-storage-luks-', dir=self.rules_dir)
+            self.dir_fd = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_CLOEXEC', 0))
+
+        # Keep names out of udev syntax. The process-owned directory descriptor
+        # makes the rule inert on exit, even if the module is interrupted.
+        prefix = os.path.basename(self.directory) + '-'
+        with open(os.path.join(self.directory, prefix + name), 'a'):
+            pass
+        if self.rule is None:
+            with tempfile.NamedTemporaryFile(prefix='99-zz-storage-luks-', suffix='.rules',
+                                             dir=self.rules_dir, mode='w', delete=False) as stream:
+                self.rule = stream.name
+                stream.write('SUBSYSTEM=="block", KERNEL=="dm-*", ENV{DM_UUID}=="CRYPT-LUKS*", '
+                             'TEST=="/proc/%d/fd/%d/%s$env{DM_NAME}", ENV{SYSTEMD_READY}="0"\n'
+                             % (os.getpid(), self.dir_fd, prefix))
+            self._reload()
+
+    def restore(self):
+        if self.dir_fd is not None:
+            os.close(self.dir_fd)
+        if self.directory is not None:
+            shutil.rmtree(self.directory)
+        if self.rule is not None:
+            os.unlink(self.rule)
+            self._reload()
+
+
+def get_existing_luks_map_name(blivet_obj, device):
+    """Find an unambiguous, unused crypttab name for a closed LUKS device."""
+    if not os.path.exists('/etc/crypttab'):
+        return None
+
+    entries = []
+    with open('/etc/crypttab') as stream:
+        for line in stream:
+            if line.lstrip().startswith('#'):
+                continue
+            fields = line.split()
+            if len(fields) >= 2:
+                entries.append((fields[0], blivet_obj.devicetree.resolve_device(fields[1])))
+
+    names = set(name for name, backing in entries if backing == device)
+    if not names:
+        return None
+    if len(names) != 1:
+        raise BlivetAnsibleError("ambiguous crypttab names for device '%s'" % device.path)
+
+    name = names.pop()
+    if any(entry_name == name and backing != device for entry_name, backing in entries):
+        raise BlivetAnsibleError("ambiguous crypttab name '%s'" % name)
+    if name in ('.', '..') or '/' in name or '\x00' in name:
+        raise BlivetAnsibleError("invalid crypttab name '%s'" % name)
+
+    path = '/dev/mapper/' + name
+    if blivet_obj.devicetree.resolve_device(path) is not None or os.path.lexists(path):
+        raise BlivetAnsibleError("crypttab name '%s' is already in use" % name)
+    return name
+
+
 class BlivetBase(object):
     blivet_device_class = None
     _type = None
@@ -547,8 +657,11 @@ class BlivetBase(object):
         if device == device.raw_device and self._spec_dict['encryption']:
             # add luks
             luks_name = "luks-%s" % device._name
-            if safe_mode and (device.original_format.type is not None
-                              or device.original_format.name != get_format(None).name):
+            # Assisted by OpenCode using model GPT-6.1 Sol
+            # New devices can already have a planned format that does not exist yet.
+            if safe_mode and device.original_format.exists and (
+                    device.original_format.type is not None
+                    or device.original_format.name != get_format(None).name):
                 raise BlivetAnsibleError("cannot remove existing formatting on device '%s' in safe mode due to adding encryption" %
                                          device._name)
             if not device.format.exists:
@@ -664,6 +777,14 @@ class BlivetVolume(BlivetBase):
     def __init__(self, blivet_obj, volume, bpool=None):
         super(BlivetVolume, self).__init__(blivet_obj, volume)
         self._blivet_pool = bpool
+        # Assisted by OpenCode using model GPT-6.2 Astra
+        self._luks_final_state = None
+        if self.ultimately_present:
+            self._luks_final_state = volume.get('encryption_luks_final_state') or (volume_defaults or {}).get('encryption_luks_final_state')
+            if self._luks_final_state is not None and self._luks_final_state not in LUKS_FINAL_STATES:
+                raise BlivetAnsibleError("invalid encryption_luks_final_state for volume '%s': %s" % (volume['name'], self._luks_final_state))
+        self._luks_was_open = False
+        self._entry_mounts = []
 
     @property
     def _volume(self):
@@ -716,18 +837,67 @@ class BlivetVolume(BlivetBase):
             return
 
         if device.format.type == 'luks':
-            # XXX If we have no key we will always re-encrypt.
-            device.format._key_file = self._volume.get('encryption_key')
-            device.format.passphrase = self._volume.get('encryption_password')
-
-            # set up the original format as well since it'll get used for processing
-            device.original_format._key_file = self._volume.get('encryption_key')
-            device.original_format.passphrase = self._volume.get('encryption_password')
+            if self._luks_final_state:
+                self._luks_was_open = not device.isleaf or device.format.status
+                if len(device.children) > 1:
+                    raise BlivetAnsibleError("multiple mappings for LUKS volume '%s'" % device.path)
+            # Assisted by OpenCode using models GPT-6.1 Sol, GPT-6.2 Astra
+            # Keep both formats configured for subsequent action processing.
+            for fmt in (device.format, device.original_format):
+                if self._volume.get('encryption_key'):
+                    if hasattr(fmt, '_key_file'):
+                        # Older Blivet exposes this field through a read-only property.
+                        fmt._key_file = self._volume['encryption_key']
+                    else:
+                        fmt.key_file = self._volume['encryption_key']
+                if self._volume.get('encryption_password'):
+                    fmt.passphrase = self._volume['encryption_password']
             if device.isleaf:
-                self._blivet.devicetree.populate()
+                if device.format.has_key and self._volume.get('encryption') is not False:
+                    # Populate discovers mappings but does not reopen known formats.
+                    was_open = device.format.status
+                    if not was_open:
+                        name = get_existing_luks_map_name(self._blivet, device)
+                        if name:
+                            for fmt in (device.format, device.original_format):
+                                fmt.map_name = name
+                        if check_mode or self._luks_final_state in ('preserve', 'closed'):
+                            temporary_luks_udev.protect(device.format.map_name)
+                    try:
+                        device.format.setup()
+                    except LUKSError as e:
+                        raise BlivetAnsibleError("failed to unlock volume '%s': %s" % (self._volume['name'], str(e)))
+                    if not was_open and (check_mode or self._luks_final_state):
+                        temporary_luks_formats.append(device.format)
+                    # The backing device is already known. Discover its mapper
+                    # without re-probing unrelated disks (notably multipath).
+                    udev.settle()
+                    path = "/dev/mapper/%s" % device.format.map_name
+                    info = udev.get_device(device_node=path)
+                    if info is not None:
+                        self._blivet.devicetree.handle_device(info)
+                    if device.isleaf:
+                        raise BlivetAnsibleError("failed to discover unlocked volume '%s'" % self._volume['name'])
+                elif self._luks_final_state in ('closed', 'preserve') and not self._luks_was_open:
+                    # A state-only declaration needs no access to the payload.
+                    # Never silently skip a requested format, size or mount.
+                    identity = ('name', 'type', 'state', 'disks', 'encryption', 'encryption_luks_final_state')
+                    if self._volume.get('encryption') is False or any(
+                            value not in (None, [], False) for key, value in self._volume.items() if key not in identity):
+                        raise BlivetAnsibleError("cannot inspect closed LUKS volume '%s' without an encryption key or password" % device.path)
+                    self._volume['_locked_only'] = True
+                else:
+                    self._blivet.devicetree.populate()
 
             if not device.isleaf:
                 device = device.children[0]
+            elif self._luks_final_state and not self._volume.get('_locked_only'):
+                raise BlivetAnsibleError("cannot inspect closed LUKS volume '%s' without an encryption key or password" % device.path)
+
+            if self._luks_was_open:
+                if self._luks_final_state == 'closed' and BlockDev.crypto_luks_status(device.name) != 'active':
+                    raise BlivetAnsibleError("cannot close LUKS mapping '%s': it is in use" % device.name)
+                self._entry_mounts = mounts_cache.get_mountpoints(device.path, getattr(device.format, 'subvolspec', None))
 
         self._device = device
 
@@ -749,7 +919,7 @@ class BlivetVolume(BlivetBase):
             luks_fmt = self._device.format
 
         if param_name == 'size':
-            self._volume['size'] = int(self._device.size.convert_to())
+            self._volume['size'] = int(self._device.raw_device.size.convert_to())
         elif param_name == 'fs_type' and (self._device.format.type or self._device.format.name != get_format(None).name):
             self._volume['fs_type'] = self._device.format.type
         elif param_name == 'fs_label':
@@ -852,47 +1022,93 @@ class BlivetVolume(BlivetBase):
     def _manage_cache(self):
         pass
 
+    # Assisted by OpenCode using model GPT-6.2 Astra
+    def _check_luks_resize(self, raw, size):
+        """Validate a direct, existing LUKS mapping before scheduling any resize."""
+        try:
+            if hasattr(BlockDev, "crypto_luks_get_metadata_size"):  # libblockdev 2
+                offset = Size(BlockDev.crypto_luks_get_metadata_size(raw.path))
+            else:  # libblockdev 3
+                offset = Size(BlockDev.crypto_luks_info(raw.path).metadata_size)
+        except (GLib.Error, AttributeError) as e:
+            raise BlivetAnsibleError("cannot read LUKS data offset for '%s': %s" % (raw.path, e))
+
+        payload_size = raw.size - offset
+        unused = payload_size - self._device.size
+        if unused:
+            # Older Blivet has no sector_size property. Only accept a tail
+            # smaller than one logical sector of the actual mapper.
+            sector_size = int(get_sysfs_attr(self._device.sysfs_path, "queue/logical_block_size") or 0)
+            if not 0 < unused < sector_size:
+                raise BlivetAnsibleError("LUKS mapping '%s' is %s, but its backing device has %s of payload"
+                                         % (self._device.name, self._device.size, payload_size))
+        if size != raw.size:
+            # Older Blivet planners subtract the same constant for both LUKS versions.
+            planned_offset = getattr(raw.format, '_header_size', None) or devicelibs.crypto.LUKS_METADATA_SIZE
+            if planned_offset != offset:
+                raise BlivetAnsibleError("cannot resize '%s': Blivet assumes a LUKS data offset of %s, but the on-disk offset is %s"
+                                         % (raw.path, planned_offset, offset))
+
     def _resize(self):
         """ Schedule actions as needed to ensure the device has the desired size. """
         size = self._get_size()
+        # Match creation: size describes the backing volume, not the LUKS payload.
+        device = self._device.raw_device
 
-        if size and self._device.size != size:
+        if size and self._device.exists and self._device.type == "luks/dm-crypt" and self._device.parents[0] == device:
+            self._check_luks_resize(device, size)
+
+        if size and device.size != size:
+            if device != self._device:
+                # LUKS resizability depends on size information for both layers.
+                device.format.update_size_info()
             try:
                 self._device.format.update_size_info()
             except AttributeError:
                 # Error handling is done next.
                 pass
 
-            if not self._device.resizable:
-                return
+            if not device.resizable or not self._device.resizable:
+                if device == self._device:
+                    # Preserve the role's no-op for unsupported plain devices.
+                    return
+                raise BlivetAnsibleError("volume '%s' cannot be resized from %s to %s" %
+                                         (self._volume['name'], device.size, size))
 
-            if size > self._device.size:
-                trim_percent = abs((1.0 - float(self._device.max_size / size)) * 100)
-                log.debug("resize: size=%s->%s ; trim=%s", self._device.size, size, trim_percent)
-                if size > self._device.max_size and trim_percent <= MAX_TRIM_PERCENT:
+            # Keep filesystem limits in the same size domain as the raw target.
+            metadata_size = device.size - self._device.size
+            min_size = max(device.min_size, self._device.min_size + metadata_size)
+            max_size = min(device.max_size, self._device.max_size + metadata_size)
+            if size > device.size:
+                trim_percent = abs((1.0 - float(max_size / size)) * 100)
+                log.debug("resize: size=%s->%s ; trim=%s", device.size, size, trim_percent)
+                if size > max_size and trim_percent <= MAX_TRIM_PERCENT:
                     log.info("adjusting %s resize target from %s to %s to fit in free space",
                              self._volume['name'],
                              size,
-                             self._device.max_size)
-                    size = self._device.max_size
-                    if size == self._device.size:
+                             max_size)
+                    size = max_size
+                    if size == device.size:
                         return
-            elif size < self._device.size:
-                trim_percent = abs((1.0 - float(self._device.min_size / size)) * 100)
-                log.debug("resize: size=%s->%s ; trim=%s", self._device.size, size, trim_percent)
-                if size < self._device.min_size and trim_percent <= MAX_TRIM_PERCENT:
+            elif size < device.size:
+                trim_percent = abs((1.0 - float(min_size / size)) * 100)
+                log.debug("resize: size=%s->%s ; trim=%s", device.size, size, trim_percent)
+                if size < min_size and trim_percent <= MAX_TRIM_PERCENT:
                     log.info("adjusting %s resize target from %s to %s match device min size",
                              self._volume['name'],
                              size,
-                             self._device.min_size)
-                    size = self._device.min_size
-                    if size == self._device.size:
+                             min_size)
+                    size = min_size
+                    if size == device.size:
                         return
 
-            if not self._device.min_size <= size <= self._device.max_size:
+            if not min_size <= size <= max_size:
                 raise BlivetAnsibleError("volume '%s' cannot be resized to '%s'" % (self._volume['name'], size))
 
             def _fs_unmount():
+                if self._luks_final_state:
+                    raise BlivetAnsibleError("cannot unmount '%s' for offline resize with encryption_luks_final_state=%s" %
+                                             (self._device.name, self._luks_final_state))
                 if safe_mode:
                     raise BlivetAnsibleError("device '%s' must be unmounted to be resized in safe mode" %
                                              self._device.name)
@@ -906,7 +1122,7 @@ class BlivetVolume(BlivetBase):
 
             if self._device.format.status and self._device.format.mountable:
                 if hasattr(self._device.format, "_resize_support") and hasattr(fslib, "FSResize"):
-                    if size > self._device.size:
+                    if size > device.size:
                         # online grow
                         if self._device.format._resize_support & fslib.FSResize.ONLINE_GROW:
                             log.debug("filesystem '%s' supports online grow, will attempt to resize '%s' while mounted",
@@ -914,7 +1130,7 @@ class BlivetVolume(BlivetBase):
                         else:
                             # online grow not supported, try unmount the device
                             _fs_unmount()
-                    elif size < self._device.size:
+                    elif size < device.size:
                         # online shrink
                         if self._device.format._resize_support & fslib.FSResize.ONLINE_SHRINK:
                             log.debug("filesystem '%s' supports online shrink, will attempt to resize '%s' while mounted",
@@ -927,13 +1143,10 @@ class BlivetVolume(BlivetBase):
                     _fs_unmount()
 
             try:
-                self._blivet.resize_device(self._device, size)
+                self._blivet.resize_device(device, size)
             except ValueError as e:
-                raise BlivetAnsibleError("volume '%s' cannot be resized from %s to %s: %s" % (self._device.name,
-                                                                                              self._device.size,
-                                                                                              size, str(e)))
-        elif size and self._device.exists and self._device.size != size and not self._device.resizable:
-            raise BlivetAnsibleError("volume '%s' cannot be resized from %s to %s" % (self._device.name, self._device.size, size))
+                raise BlivetAnsibleError("volume '%s' cannot be resized from %s to %s: %s" %
+                                         (self._device.name, device.size, size, str(e)))
 
     def _reformat(self):
         """ Schedule actions as needed to ensure the volume is formatted as specified. """
@@ -956,6 +1169,9 @@ class BlivetVolume(BlivetBase):
             raise BlivetAnsibleError("cannot remove existing formatting on volume '%s' in safe mode" % self._volume['name'])
 
         if self._device.format.status and (self._device.format.mountable or self._device.format.type == "swap"):
+            if self._luks_final_state:
+                raise BlivetAnsibleError("cannot reformat active LUKS volume '%s' with encryption_luks_final_state=%s" %
+                                         (self._volume['name'], self._luks_final_state))
             self._device.format.teardown()
         if not self._device.isleaf or fmt is None:
             self._blivet.devicetree.recursive_remove(self._device, remove_device=False)
@@ -964,15 +1180,37 @@ class BlivetVolume(BlivetBase):
 
     def manage(self):
         """ Schedule actions to configure this volume according to the yaml input. """
+        if self._luks_final_state == 'mounted':
+            mount_point = self._volume.get('mount_point')
+            if mount_point is None:
+                mount_point = volume_defaults.get('mount_point')
+            if not mount_point or not os.path.isabs(mount_point):
+                raise BlivetAnsibleError("encryption_luks_final_state=mounted requires an absolute mount_point for volume '%s'" % self._volume['name'])
+            # Keep the requested default when adopting an unmounted filesystem.
+            self._volume['mount_point'] = mount_point
         # look up the device
         self._look_up_device()
 
+        if self._luks_final_state == 'mounted':
+            target = os.path.normpath(mount_point)
+            if mounts_cache.is_mountpoint(target) and target not in self._entry_mounts:
+                raise BlivetAnsibleError("mount point '%s' is in use by another filesystem" % target)
+
+        if self._volume.get('_locked_only'):
+            self._volume['encryption'] = True
+            self._volume['_raw_device'] = self._device.path
+            return
+
+        inherit_size = self._device is not None and self._volume.get('size') is None
         self._apply_defaults()
 
         # schedule destroy if appropriate
         if not self.ultimately_present:
             self._destroy()
             return
+
+        if self._luks_final_state and not self._volume['encryption']:
+            raise BlivetAnsibleError("encryption_luks_final_state requires a LUKS-encrypted volume: '%s'" % self._volume['name'])
 
         # schedule create if appropriate
         self._create()
@@ -992,13 +1230,49 @@ class BlivetVolume(BlivetBase):
             raise BlivetAnsibleError("volume '%s' has a mount point but no mountable file system" % self._volume['name'])
 
         # schedule resize if appropriate
-        if self._device.raw_device.exists and self._volume['size']:
+        if self._device.raw_device.exists and self._volume['size'] and not inherit_size:
             self._resize()
 
         # save device identifiers for use by the role
         self._volume['_device'] = self._device.path
         self._volume['_raw_device'] = self._device.raw_device.path
         self._volume['_mount_id'] = self._device.fstab_spec
+
+    def finish_luks_state(self, result):
+        """Commit a requested transition. Return an owned mapping to keep open."""
+        state = self._luks_final_state
+        want_open = self._luks_was_open if state == 'preserve' else state != 'closed'
+        mount_point = self._volume['mount_point']
+        mounted_here = bool(mount_point and os.path.normpath(mount_point) in self._entry_mounts)
+        if state != 'mounted':
+            self._volume['_fstab_only'] = True
+            self._volume['_mounted_here'] = mounted_here
+        if self._luks_was_open != want_open or (state == 'mounted' and not mounted_here):
+            result['changed'] = True
+        open_at_exit = self._luks_was_open if check_mode else want_open
+        if not open_at_exit:
+            self._volume.pop('_kernel_device', None)
+        if check_mode:
+            return None
+
+        fmt = self._device.raw_device.format
+        if not want_open and self._luks_was_open:
+            # Tear down only LUKS, never its filesystem or other consumers.
+            BlockDev.crypto_luks_close(self._device.name)
+            udev.settle()
+        if want_open and fmt in temporary_luks_formats:
+            if state == 'mounted':
+                # Until the mount succeeds, the role owns this unlock. Use the
+                # kernel's DM UUID so rescue cannot close a reused mapper name.
+                dm_uuid = get_sysfs_attr(self._device.sysfs_path, "dm/uuid")
+                if not dm_uuid:
+                    raise BlivetAnsibleError("cannot identify newly opened LUKS mapping '%s'" % fmt.map_name)
+                by_id = '/dev/disk/by-id/dm-uuid-' + dm_uuid
+                if not os.path.exists(by_id):
+                    raise BlivetAnsibleError("missing device link for newly opened LUKS mapping '%s': %s" % (fmt.map_name, by_id))
+                self._volume['_pending_luks_mount'] = by_id
+            return fmt
+        return None
 
 
 class BlivetDiskVolume(BlivetVolume):
@@ -2285,6 +2559,7 @@ def manage_volume(b, volume):
     volume['_device'] = bvolume._volume.get('_device', '')
     volume['_raw_device'] = bvolume._volume.get('_raw_device', '')
     volume['_mount_id'] = bvolume._volume.get('_mount_id', '')
+    return bvolume
 
 
 def manage_pool(b, pool):
@@ -2295,6 +2570,7 @@ def manage_pool(b, pool):
         volume['_device'] = bvolume._volume.get('_device', '')
         volume['_raw_device'] = bvolume._volume.get('_raw_device', '')
         volume['_mount_id'] = bvolume._volume.get('_mount_id', '')
+    return bpool._blivet_volumes
 
 
 class FSTab(object):
@@ -2357,17 +2633,22 @@ def get_mount_info(pools, volumes, actions, fstab):
                                        'state': 'absent', 'fstype': mount['fs_type']})
 
     def handle_new_mount(volume, fstab):
+        if volume.get('_locked_only'):
+            return False, None
         replace = None
         mounted = False
 
         mount = fstab.lookup('device_path', volume['_device'])
+        if mount is None and volume.get('encryption_luks_final_state'):
+            # The filesystem UUID may not have resolved while the mapper was closed.
+            mount = fstab.lookup('device_id', volume['_mount_id'])
         if (volume['mount_point'] and volume['mount_point'].startswith('/')) \
            or volume['fs_type'] == 'swap':
             mounted = True
 
         # handle removal of existing mounts of this volume
         if mount and mount['fs_type'] != 'swap' and mount['mount_point'] != volume['mount_point']:
-            replace = dict(path=mount['mount_point'], state="absent")
+            replace = dict(path=mount['mount_point'], state='absent_from_fstab' if volume.get('_fstab_only') else 'absent')
 
         return mounted, replace
 
@@ -2409,12 +2690,19 @@ def get_mount_info(pools, volumes, actions, fstab):
                            'path': volume['mount_point'] if volume['fs_type'] != "swap" else "none",
                            'fstype': mount_fstype(volume),
                            'opts': volume['mount_options'],
-                           'dump': volume['mount_check'],
-                           'passno': volume['mount_passno'],
-                           'state': 'mounted' if volume['fs_type'] != "swap" else "present",
+                           'dump': volume.get('mount_check', 0),
+                           'passno': volume.get('mount_passno', 0),
+                           'state': 'present' if volume.get('_fstab_only') or volume['fs_type'] == "swap" else 'mounted',
                            'owner': volume['mount_user'],
                            'group': volume['mount_group'],
                            'mode': volume['mount_mode']})
+        if volume.get('_fstab_only') and volume['fs_type'] != 'swap':
+            mount_info[-1]['fstab_only'] = True
+            if not volume['_mounted_here']:
+                # Do not apply filesystem ownership to the uncovered directory.
+                mount_info[-1].update(owner=None, group=None, mode=None)
+        if '_pending_luks_mount' in volume:
+            mount_info[-1]['pending_luks_mount'] = volume['_pending_luks_mount']
 
     return mount_info
 
@@ -2422,7 +2710,8 @@ def get_mount_info(pools, volumes, actions, fstab):
 def get_crypt_info(actions):
     info = list()
     for action in actions:
-        if not (action.is_format and action.format.type == 'luks'):
+        if not (action.is_format and action.format.type == 'luks'
+                and (action.is_create or action.is_destroy)):
             continue
 
         info.append(dict(backing_device=action.device.path,
@@ -2449,6 +2738,13 @@ def get_required_packages(b, pools, volumes):
     return sorted(list(set(packages)))
 
 
+def setup_swap(device, volume):
+    """Do not start a consumer of a mapping whose runtime state is managed separately."""
+    if device.format.type == 'swap' and not volume.get('encryption_luks_final_state'):
+        if not (check_mode and device.raw_device.format in temporary_luks_formats):
+            device.format.setup()
+
+
 def update_fstab_identifiers(b, pools, volumes):
     """ Update fstab device identifiers.
 
@@ -2462,7 +2758,7 @@ def update_fstab_identifiers(b, pools, volumes):
         all_volumes += pool['volumes']
 
     for volume in all_volumes:
-        if volume['state'] == 'present':
+        if volume['state'] == 'present' and not volume.get('_locked_only'):
             device = b.devicetree.resolve_device(volume['_mount_id'])
             if device is None and volume['encryption']:
                 device = b.devicetree.resolve_device(volume['_raw_device'])
@@ -2473,8 +2769,7 @@ def update_fstab_identifiers(b, pools, volumes):
             if device is None:
                 raise BlivetAnsibleError("failed to look up device for volume %s (%s/%s)" % (volume['name'], volume['_device'], volume['_mount_id']))
             volume['_mount_id'] = device.fstab_spec
-            if device.format.type == 'swap':
-                device.format.setup()
+            setup_swap(device, volume)
 
             if device.status:
                 volume['_kernel_device'] = os.path.realpath(device.path)
@@ -2492,10 +2787,9 @@ def activate_swaps(b, pools, volumes):
         all_volumes += pool['volumes']
 
     for volume in all_volumes:
-        if volume['state'] == 'present':
+        if volume['state'] == 'present' and not volume.get('_locked_only'):
             device = b.devicetree.resolve_device(volume['_mount_id'])
-            if device.format.type == 'swap':
-                device.format.setup()
+            setup_swap(device, volume)
 
 
 def format_option(name, option, input, indent):
@@ -2557,6 +2851,7 @@ def run_module():
                               encryption_key=dict(type='str', no_log=False),
                               encryption_key_size=dict(type='int'),
                               encryption_luks_version=dict(type='str'),
+                              encryption_luks_final_state=dict(type='str', choices=LUKS_FINAL_STATES),
                               encryption_password=dict(type='str', no_log=True),
                               fs_create_options=dict(type='str'),
                               fs_label=dict(type='str'),
@@ -2693,30 +2988,70 @@ def run_module():
     global uses_kmod_kvdo
     uses_kmod_kvdo = module.params['uses_kmod_kvdo']
 
+    global check_mode
+    check_mode = module.check_mode
+    del temporary_luks_formats[:]
+    global temporary_luks_udev
+    temporary_luks_udev = CheckModeLUKSUdev(module)
+
+    # Finish discovery and restore temporary mappings before emitting any JSON.
+    errors = []
+    keep_open = []
+    try:
+        keep_open = _run_storage(module, result) or []
+    except Exception as e:
+        errors.append(str(e))
+    finally:
+        close_temporary_luks([fmt for fmt in temporary_luks_formats if fmt not in keep_open], errors)
+        del temporary_luks_formats[:]
+        try:
+            temporary_luks_udev.restore()
+        except Exception as e:
+            errors.append("failed to remove temporary LUKS udev rule: %s" % e)
+        if errors:
+            close_temporary_luks(keep_open, errors)
+
+    if errors:
+        module.fail_json(msg="; ".join(errors), **result)
+    module.exit_json(**result)
+
+
+def close_temporary_luks(formats, errors):
+    for fmt in reversed(formats):
+        try:
+            fmt.teardown()
+        except Exception as e:
+            errors.append("failed to close temporary LUKS mapping '%s': %s" % (fmt.map_name, e))
+
+
+def _run_storage(module, result):
+    """Collect results before returning control for cleanup and JSON output."""
     b = Blivet()
     b.reset()
     fstab = FSTab(b)
     actions = list()
 
     if module.params['packages_only']:
-        try:
-            result['packages'] = get_required_packages(b, module.params['pools'], module.params['volumes'])
-        except BlivetAnsibleError as e:
-            module.fail_json(msg=str(e), **result)
-        module.exit_json(**result)
+        result['packages'] = get_required_packages(b, module.params['pools'], module.params['volumes'])
+        return
 
     def record_action(action):
         if action.is_format and action.format.type is None:
             return
 
         actions.append(action)
+        if action.is_create and action.is_format and action.format in new_luks_formats:
+            # Blivet assigns the real mapper name when it writes the LUKS header.
+            temporary_luks_formats.append(action.format)
+            if new_luks_formats[action.format] in ('preserve', 'closed'):
+                temporary_luks_udev.protect(action.format.map_name)
 
     def udev_trigger_device(device):
         """Trigger a udev change event for the device and wait for udev."""
         sys_path = device.path
         if os.path.islink(sys_path):
             sys_path = os.readlink(sys_path)
-        trigger(action='change', subsystem='block', name=os.path.basename(sys_path))
+        udev.trigger(action='change', subsystem='block', name=os.path.basename(sys_path))
 
     # Assisted by goose using model(s) glm-5-3
     def ensure_udev_update(action):
@@ -2744,30 +3079,26 @@ def run_module():
                     fs_type=action.format.type if action.is_format else None,
                     device=action.device.path)
 
+    managed_volumes = []
     duplicates = find_duplicate_names(module.params['pools'])
     if duplicates:
-        module.fail_json(msg="multiple pools with the same name: {0}".format(",".join(duplicates)),
-                         **result)
+        raise BlivetAnsibleError("multiple pools with the same name: {0}".format(",".join(duplicates)))
     for pool in module.params['pools']:
         duplicates = find_duplicate_names(pool.get('volumes', list()))
         if duplicates:
-            module.fail_json(msg="multiple volumes in pool '{0}' with the "
-                                 "same name: {1}".format(pool['name'], ",".join(duplicates)),
-                             **result)
-        try:
-            manage_pool(b, pool)
-        except BlivetAnsibleError as e:
-            module.fail_json(msg=str(e), **result)
+            raise BlivetAnsibleError("multiple volumes in pool '{0}' with the "
+                                     "same name: {1}".format(pool['name'], ",".join(duplicates)))
+        managed_volumes.extend(manage_pool(b, pool))
 
     duplicates = find_duplicate_names(module.params['volumes'])
     if duplicates:
-        module.fail_json(msg="multiple volumes with the same name: {0}".format(",".join(duplicates)),
-                         **result)
+        raise BlivetAnsibleError("multiple volumes with the same name: {0}".format(",".join(duplicates)))
     for volume in module.params['volumes']:
-        try:
-            manage_volume(b, volume)
-        except BlivetAnsibleError as e:
-            module.fail_json(msg=str(e), **result)
+        managed_volumes.append(manage_volume(b, volume))
+
+    final_states = [v for v in managed_volumes if v._luks_final_state and not v._volume.get('_locked_only')]
+    new_luks_formats = {v._device.raw_device.format: v._luks_final_state for v in final_states
+                        if not v._device.raw_device.format.exists}
 
     scheduled = b.devicetree.actions.find()
     result['packages'] = b.packages[:]
@@ -2785,22 +3116,30 @@ def run_module():
         try:
             b.devicetree.actions.process(devices=b.devicetree.devices, dry_run=module.check_mode)
         except Exception as e:
-            module.fail_json(msg="Failed to commit changes to disk: %s" % str(e), **result)
-        finally:
+            # Assisted by OpenCode using model GPT-6.2 Astra
+            # Only completed actions are known to have changed storage.
+            result['changed'] = bool(actions)
+            raise BlivetAnsibleError("Failed to commit changes to disk: %s" % str(e))
+        else:
+            # A successful dry run predicts a change without executing actions.
             result['changed'] = True
+        finally:
             result['actions'] = [action_dict(a) for a in actions]
 
     update_fstab_identifiers(b, module.params['pools'], module.params['volumes'])
     activate_swaps(b, module.params['pools'], module.params['volumes'])
 
+    keep_open = []
+    for volume in final_states:
+        fmt = volume.finish_luks_state(result)
+        if fmt is not None:
+            keep_open.append(fmt)
     result['mounts'] = get_mount_info(module.params['pools'], module.params['volumes'], actions, fstab)
     result['crypts'] = get_crypt_info(actions)
     result['leaves'] = [d.path for d in b.devicetree.leaves]
     result['pools'] = module.params['pools']
     result['volumes'] = module.params['volumes']
-
-    # success - return result
-    module.exit_json(**result)
+    return keep_open
 
 
 def main():

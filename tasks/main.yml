@@ -12,9 +12,34 @@
 - name: Define an empty list of volumes to be used in testing
   set_fact:
     _storage_volumes_list: []
+    blivet_output: {}
+    __storage_completed_luks_mounts: []
 
-- name: Include the appropriate provider tasks
-  include_tasks: "main-{{ storage_provider }}.yml"
+# Assisted by OpenCode using model GPT-6.2 Astra
+- name: Apply storage configuration
+  block:
+    - name: Include the appropriate provider tasks
+      include_tasks: "main-{{ storage_provider }}.yml"
+  rescue:
+    - name: Close mappings opened for mounts that did not complete
+      ansible.builtin.command:
+        argv: [cryptsetup, close, --, "{{ item }}"]
+        removes: "{{ item }}"
+      loop: >-
+        {{ blivet_output.mounts | d([]) | selectattr('pending_luks_mount', 'defined')
+           | map(attribute='pending_luks_mount') | difference(__storage_completed_luks_mounts) }}
+      register: __storage_luks_cleanup
+      failed_when: false
+
+    - name: Report the storage failure and any errors closing mappings
+      ansible.builtin.fail:
+        msg: >-
+          {{ ansible_failed_result.msg | d(ansible_failed_result) }}{{
+             ('; LUKS cleanup: ' ~ (errors | join('; '))) if errors else '' }}
+      vars:
+        errors: >-
+          {{ __storage_luks_cleanup.results | selectattr('rc', 'defined')
+             | rejectattr('rc', 'equalto', 0) | map(attribute='stderr') | list }}
 
 - name: Record role success fingerprint
   sr_fingerprint:
