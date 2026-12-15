@@ -1263,7 +1263,7 @@ class BlivetVolume(BlivetBase):
         if want_open and fmt in temporary_luks_formats:
             if state == 'mounted':
                 # Until the mount succeeds, the role owns this unlock. Use the
-                # kernel's DM UUID so rescue cannot close a reused mapper name.
+                # kernel's DM UUID so cleanup cannot close a reused mapper name.
                 dm_uuid = get_sysfs_attr(self._device.sysfs_path, "dm/uuid")
                 if not dm_uuid:
                     raise BlivetAnsibleError("cannot identify newly opened LUKS mapping '%s'" % fmt.map_name)

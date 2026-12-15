@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Assisted by OpenCode using model GPT-6.2 Astra
+# Assisted by OpenCode using models GPT-6.2 Astra, GPT-6.3 Astra
 ---
 - name: Test per-volume LUKS mapping and mount state
   hosts: all
@@ -114,15 +114,25 @@
               - not blivet_output.changed
               - blivet_output.mounts | length == 0
 
-        - name: Request a mount with an invalid filesystem option
-          ansible.builtin.include_tasks: verify-role-failed.yml
-          vars:
-            policy:
-              encryption_luks_final_state: mounted
-              mount_options: noauto,invalid-storage-test-option
-            __storage_failed_params:
-              storage_pools: ["{{ storage_test_pool }}"]
-            __storage_failed_exception: "Error mounting"
+        - name: Verify that cleanup preserves the original mount failure
+          block:
+            - name: Request a mount with an invalid filesystem option
+              ansible.builtin.include_tasks: tasks/run_role_with_clear_facts.yml
+              vars:
+                policy:
+                  encryption_luks_final_state: mounted
+                  mount_options: noauto,invalid-storage-test-option
+                storage_pools: ["{{ storage_test_pool }}"]
+
+            - name: Reject an unexpected mount success
+              ansible.builtin.fail:
+                msg: The invalid mount option was accepted
+          rescue:
+            - name: Require the mount module's own error
+              ansible.builtin.assert:
+                that:
+                  - ansible_failed_task.action.split('.')[-1] in ['mount', 'mount_python_27']
+                  - ansible_failed_result.msg is search('Error mounting')
 
         - name: Verify the failed mount did not leak the unlock
           ansible.builtin.command:
