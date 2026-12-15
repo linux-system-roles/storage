@@ -296,6 +296,12 @@ variables:
               all data on that volume will be removed as part of the process of
               adding/removing the encryption layer.
 
+  On systemd hosts, the role temporarily masks cryptsetup services for affected
+  devices while Blivet works on them. Masks are created in `/run` without stopping
+  active services. Unrelated services and existing administrator masks are left
+  alone. Check mode does not change unit masks. If the storage process is killed
+  before cleanup, a runtime mask can remain until reboot.
+
 - `encryption_password`
 
   This string specifies a password or passphrase used to unlock/open the LUKS volume.
@@ -408,9 +414,8 @@ only the contents of such partitions are wiped; the partition and the partition 
 
 ### `storage_udevadm_trigger`
 
-When true (the default is false), the role will use udevadm trigger
-to cause udev changes to take effect immediately.  This may help on some
-platforms with "buggy" udev.
+When true (the default is false), the role retriggers udev on the affected block
+devices after committing storage changes. This may help on platforms with udev issues.
 
 ### `storage_use_partitions`
 

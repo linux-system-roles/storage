@@ -358,6 +358,14 @@ options:
             - bool - set if platform uses_kmod_kvdo
         type: bool
         default: false
+    manage_cryptsetup:
+        description: Temporarily mask systemd cryptsetup instances affected by storage operations.
+        type: bool
+        default: false
+    udevadm_trigger:
+        description: Retrigger block events for affected devices after committing storage changes.
+        type: bool
+        default: false
 author:
     - David Lehman (@dwlehman)
 '''
@@ -417,8 +425,10 @@ volumes:
 '''
 
 import copy
+import errno
 import logging
 import os
+import stat
 import traceback
 import inspect
 import re
@@ -441,7 +451,7 @@ try:
     from blivet3.size import Size
     from blivet3.static_data.lvm_info import pvs_info
     from blivet3.udev import trigger
-    from blivet3.util import set_up_logging
+    from blivet3.util import run_program_and_capture_output, set_up_logging
     BLIVET_PACKAGE = 'blivet3'
 except ImportError:
     LIB_IMP_ERR3 = traceback.format_exc()
@@ -459,7 +469,7 @@ except ImportError:
         from blivet.size import Size
         from blivet.static_data.lvm_info import pvs_info
         from blivet.udev import trigger
-        from blivet.util import set_up_logging
+        from blivet.util import run_program_and_capture_output, set_up_logging
         BLIVET_PACKAGE = 'blivet'
     except ImportError:
         LIB_IMP_ERR = traceback.format_exc()
@@ -472,6 +482,8 @@ except ImportError:
 
 from ansible.module_utils.basic import AnsibleModule
 from ansible.module_utils.storage_lsr.argument_validator import validate_parameters
+# Assisted by OpenCode using model GPT-6.2 Astra
+from ansible.module_utils.storage_lsr.cryptsetup import CryptsetupMasks
 
 if BLIVET_PACKAGE:
     blivet_flags.debug = True
@@ -724,6 +736,7 @@ class BlivetVolume(BlivetBase):
             device.original_format._key_file = self._volume.get('encryption_key')
             device.original_format.passphrase = self._volume.get('encryption_password')
             if device.isleaf:
+                self._blivet.cryptsetup_masks.protect([device])
                 self._blivet.devicetree.populate()
 
             if not device.isleaf:
@@ -900,6 +913,7 @@ class BlivetVolume(BlivetBase):
                 log.info("unmounting device %s for offline resize", self._device.name)
 
                 try:
+                    self._blivet.cryptsetup_masks.protect([self._device])
                     self._device.format.teardown()
                 except Exception as e:
                     raise BlivetAnsibleError("failed to unmount '%s' to allow offline resize: %s" % (self._device.name, str(e)))
@@ -956,6 +970,7 @@ class BlivetVolume(BlivetBase):
             raise BlivetAnsibleError("cannot remove existing formatting on volume '%s' in safe mode" % self._volume['name'])
 
         if self._device.format.status and (self._device.format.mountable or self._device.format.type == "swap"):
+            self._blivet.cryptsetup_masks.protect([self._device])
             self._device.format.teardown()
         if not self._device.isleaf or fmt is None:
             self._blivet.devicetree.recursive_remove(self._device, remove_device=False)
@@ -2629,6 +2644,8 @@ def run_module():
         destroy_partition_device=dict(type='bool', required=False, default=True),
         diskvolume_mkfs_option_map=dict(type='dict', required=False, default={}),
         uses_kmod_kvdo=dict(type='bool', required=False, default=False),
+        manage_cryptsetup=dict(type='bool', default=False),
+        udevadm_trigger=dict(type='bool', default=False),
     )
 
     # comment this out if not generating module docs
@@ -2694,16 +2711,57 @@ def run_module():
     uses_kmod_kvdo = module.params['uses_kmod_kvdo']
 
     b = Blivet()
-    b.reset()
-    fstab = FSTab(b)
-    actions = list()
-
     if module.params['packages_only']:
         try:
             result['packages'] = get_required_packages(b, module.params['pools'], module.params['volumes'])
         except BlivetAnsibleError as e:
             module.fail_json(msg=str(e), **result)
         module.exit_json(**result)
+
+    b.reset()
+    manage_cryptsetup = module.params['manage_cryptsetup'] and not module.check_mode
+    b.cryptsetup_masks = CryptsetupMasks(b.devicetree, manage_cryptsetup, run_program_and_capture_output)
+    errors = []
+    try:
+        _manage_storage(b, module, result)
+    except Exception as exc:
+        errors.append(str(exc))
+    finally:
+        try:
+            b.cryptsetup_masks.restore()
+        except Exception as exc:
+            errors.append("failed to restore cryptsetup masks: %s" % exc)
+    if errors:
+        module.fail_json(msg="; ".join(errors), **result)
+    module.exit_json(**result)
+
+
+def trigger_affected_udev(affected):
+    """Replay the optional post-commit change event on surviving block devices."""
+    names = set()
+    for dev in affected:
+        try:
+            info = os.stat(dev.path)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                continue  # The device was removed by the transaction.
+            raise
+        if stat.S_ISBLK(info.st_mode):
+            syspath = '/sys/dev/block/%d:%d' % (os.major(info.st_rdev), os.minor(info.st_rdev))
+            names.add(os.path.basename(os.path.realpath(syspath)))
+    if not names:
+        return  # An empty set of filters would trigger the whole machine.
+    command = ['udevadm', 'trigger', '--action=change', '--subsystem-match=block']
+    command.extend('--sysname-match=' + name for name in sorted(names))
+    for args in (command, ['udevadm', 'settle']):
+        rc, output = run_program_and_capture_output(args, stderr_to_stdout=True)
+        if rc:
+            raise BlivetAnsibleError("%s failed: %s" % (' '.join(args), output.strip()))
+
+
+def _manage_storage(b, module, result):
+    fstab = FSTab(b)
+    actions = list()
 
     def record_action(action):
         if action.is_format and action.format.type is None:
@@ -2746,32 +2804,25 @@ def run_module():
 
     duplicates = find_duplicate_names(module.params['pools'])
     if duplicates:
-        module.fail_json(msg="multiple pools with the same name: {0}".format(",".join(duplicates)),
-                         **result)
+        raise BlivetAnsibleError("multiple pools with the same name: {0}".format(",".join(duplicates)))
     for pool in module.params['pools']:
         duplicates = find_duplicate_names(pool.get('volumes', list()))
         if duplicates:
-            module.fail_json(msg="multiple volumes in pool '{0}' with the "
-                                 "same name: {1}".format(pool['name'], ",".join(duplicates)),
-                             **result)
-        try:
-            manage_pool(b, pool)
-        except BlivetAnsibleError as e:
-            module.fail_json(msg=str(e), **result)
+            raise BlivetAnsibleError("multiple volumes in pool '{0}' with the "
+                                     "same name: {1}".format(pool['name'], ",".join(duplicates)))
+        manage_pool(b, pool)
 
     duplicates = find_duplicate_names(module.params['volumes'])
     if duplicates:
-        module.fail_json(msg="multiple volumes with the same name: {0}".format(",".join(duplicates)),
-                         **result)
+        raise BlivetAnsibleError("multiple volumes with the same name: {0}".format(",".join(duplicates)))
     for volume in module.params['volumes']:
-        try:
-            manage_volume(b, volume)
-        except BlivetAnsibleError as e:
-            module.fail_json(msg=str(e), **result)
+        manage_volume(b, volume)
 
     scheduled = b.devicetree.actions.find()
     result['packages'] = b.packages[:]
 
+    affected = {action.device for action in scheduled}
+    b.cryptsetup_masks.protect(affected)
     for action in scheduled:
         if action.is_destroy and action.is_format and action.format.exists and \
            (action.format.mountable or action.format.type == "swap"):
@@ -2785,10 +2836,15 @@ def run_module():
         try:
             b.devicetree.actions.process(devices=b.devicetree.devices, dry_run=module.check_mode)
         except Exception as e:
-            module.fail_json(msg="Failed to commit changes to disk: %s" % str(e), **result)
-        finally:
+            result['changed'] = bool(actions)
+            raise BlivetAnsibleError("Failed to commit changes to disk: %s" % str(e))
+        else:
             result['changed'] = True
+        finally:
             result['actions'] = [action_dict(a) for a in actions]
+
+        if module.params['udevadm_trigger'] and not module.check_mode:
+            trigger_affected_udev(affected)
 
     update_fstab_identifiers(b, module.params['pools'], module.params['volumes'])
     activate_swaps(b, module.params['pools'], module.params['volumes'])
@@ -2798,9 +2854,6 @@ def run_module():
     result['leaves'] = [d.path for d in b.devicetree.leaves]
     result['pools'] = module.params['pools']
     result['volumes'] = module.params['volumes']
-
-    # success - return result
-    module.exit_json(**result)
 
 
 def main():

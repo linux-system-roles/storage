@@ -33,9 +33,12 @@
     - name: Verify the blivet output and error message are correct
       assert:
         that:
+          # Assisted by OpenCode using model GPT-6.3 Astra
+          - ansible_failed_task.action.split('.')[-1] == 'blivet'
+          - ansible_failed_result.msg == blivet_output.msg
           - blivet_output.failed
           - blivet_output.msg is search(__storage_failed_regex)
-          - not blivet_output.changed
+          - blivet_output.changed == (__storage_failed_changed | default(false) | bool)
         msg: "{{ __storage_failed_msg }}"
       when:
         - __storage_failed_regex is defined
