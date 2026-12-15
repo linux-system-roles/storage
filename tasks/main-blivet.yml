@@ -157,10 +157,6 @@
       when:
         - __storage_fstab.stat.exists
         - blivet_output is changed
-  rescue:
-    - name: Failed message
-      fail:
-        msg: "{{ ansible_failed_result.msg | d('Storage device setup failed') if (storage_secure_logging | bool) else ansible_failed_result }}"
   always:
     - name: Unmask the systemd cryptsetup services
       systemd:
@@ -169,33 +165,25 @@
       check_mode: false
       loop: "{{ storage_cryptsetup_services }}"
 
-# Assisted by OpenCode using model GPT-6.2 Astra
+# Assisted by OpenCode using models GPT-6.2 Astra, GPT-6.3 Astra
 - name: Manage TPM2 enrollment before publishing boot entries
-  block:
-    - name: Enroll the requested tokens
-      luks_tpm2:
-        device: "{{ request.path }}"
-        expected_uuid: "{{ request.uuid | d(omit, true) }}"
-        planned: "{{ request.planned }}"
-        pcrs: "{{ volume.encryption_tpm2.pcrs }}"
-        mode: "{{ volume.encryption_tpm2.mode | d('enroll') }}"
-        encryption_password: "{{ volume.encryption_password | d(storage_volume_defaults.encryption_password | d(none), true) | d(omit, true) }}"
-        encryption_key: "{{ volume.encryption_key | d(storage_volume_defaults.encryption_key | d(none), true) | d(omit, true) }}"
-      vars:
-        volume: "{{ storage_volumes[request.volume] if request.pool == -1 else storage_pools[request.pool].volumes[request.volume] }}"
-      loop: "{{ blivet_output.tpm2_enrollments | d([]) }}"
-      loop_control:
-        loop_var: request
-        label: "{{ request.path }}"
-      register: __storage_tpm2_update
-      no_log: "{{ storage_secure_logging }}"
-  rescue:
-    - name: Report the TPM enrollment error without the invocation arguments
-      ansible.builtin.fail:
-        msg: >-
-          {{ __storage_tpm2_update.results | d([]) | selectattr('failed', 'defined')
-             | selectattr('failed') | selectattr('msg', 'defined') | map(attribute='msg')
-             | first | d('TPM2 enrollment failed') }}
+  luks_tpm2:
+    device: "{{ request.path }}"
+    expected_uuid: "{{ request.uuid | d(omit, true) }}"
+    planned: "{{ request.planned }}"
+    pcrs: "{{ volume.encryption_tpm2.pcrs }}"
+    mode: "{{ volume.encryption_tpm2.mode | d('enroll') }}"
+    encryption_password: >-
+      {{ volume.encryption_password | d(storage_volume_defaults.encryption_password | d(none), true) | d(omit, true) }}
+    encryption_key: >-
+      {{ volume.encryption_key | d(storage_volume_defaults.encryption_key | d(none), true) | d(omit, true) }}
+  vars:
+    volume: "{{ storage_volumes[request.volume] if request.pool == -1 else storage_pools[request.pool].volumes[request.volume] }}"
+  loop: "{{ blivet_output.tpm2_enrollments | d([]) }}"
+  loop_control:
+    loop_var: request
+    label: "{{ request.path }}"
+  no_log: "{{ storage_secure_logging }}"
 
 - name: Show blivet_output
   debug:
