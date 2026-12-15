@@ -1,6 +1,7 @@
 ---
 # defaults file for template
 storage_provider: "blivet"
+storage_secure_logging: true
 # yamllint disable-line rule:line-length
 storage_safe_mode: true  # fail instead of implicitly/automatically removing devices or formatting
 # yamllint enable-line rule:line-length
