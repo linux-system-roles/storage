@@ -237,6 +237,15 @@ argument_specs:
             description: >
               LUKS version to use for the volume, such as
               `luks1` or `luks2`.
+          encryption_luks_final_state:
+            type: str
+            choices: [preserve, open, mounted, closed]
+            description: >
+              Runtime state of a LUKS-encrypted volume. `preserve` keeps its
+              entry mapping and mounts (new volumes end closed). `open` unlocks
+              without requesting a mount. `mounted` unlocks and mounts at the
+              declared `mount_point`. `closed` closes an unused mapping and
+              fails if it is in use. Omit to keep the usual mount behavior.
           compression:
             type: bool
             description: >

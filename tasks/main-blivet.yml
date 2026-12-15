@@ -90,7 +90,7 @@
       selectattr('name', 'defined') |
       selectattr('status', 'defined') |
       rejectattr('status', 'match', '^not-found$') |
-      rejectattr('status', 'match', '^masked$') |
+      rejectattr('status', 'match', '^masked') |
       rejectattr('status', 'match', '^failed$') |
       map(attribute='name') |
       select('match', '^systemd-cryptsetup@') |
@@ -101,13 +101,14 @@
       service_facts:
       no_log: "{{ ansible_verbosity < 2 }}"
       when:
-        - not "services" in ansible_facts
         - not "cryptsetup_services" in storage_skip_checks | d([])
 
     - name: Mask the systemd cryptsetup services
       systemd:
         name: "{{ item }}"
         masked: true
+      # Discovery can open LUKS mappings even in check mode; block auto-activation.
+      check_mode: false
       loop: "{{ storage_cryptsetup_services }}"
 
     - name: Manage the pools and volumes to match the specified state
@@ -160,6 +161,7 @@
       systemd:
         name: "{{ item }}"
         masked: false
+      check_mode: false
       loop: "{{ storage_cryptsetup_services }}"
 
 - name: Show blivet_output
@@ -203,7 +205,7 @@
       opts: "{{ mount_info['opts'] | default(omit) }}"
       state: "{{ mount_info['state'] }}"
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            selectattr('state', 'match', '^absent$') | list }}"
+            selectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 
@@ -224,7 +226,7 @@
       opts: "{{ mount_info['opts'] | default(omit) }}"
       state: "{{ mount_info['state'] }}"
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            rejectattr('state', 'match', '^absent$') | list }}"
+            rejectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 
@@ -239,7 +241,7 @@
         mount_info['group'] != none or
         mount_info['mode'] != none
   loop: "{{ blivet_output.mounts | selectattr('state', 'defined') |
-            rejectattr('state', 'match', '^absent$') | list }}"
+            rejectattr('state', 'match', '^absent') | list }}"
   loop_control:
     loop_var: mount_info
 

@@ -12,9 +12,22 @@
 - name: Define an empty list of volumes to be used in testing
   set_fact:
     _storage_volumes_list: []
+    blivet_output: {}
+    __storage_completed_luks_mounts: []
 
-- name: Include the appropriate provider tasks
-  include_tasks: "main-{{ storage_provider }}.yml"
+# Assisted by OpenCode using models GPT-6.2 Astra, GPT-6.3 Astra
+- name: Apply storage configuration
+  block:
+    - name: Include the appropriate provider tasks
+      include_tasks: "main-{{ storage_provider }}.yml"
+  always:
+    - name: Close LUKS mappings opened for mounts that did not complete
+      ansible.builtin.command:
+        argv: [cryptsetup, close, --, "{{ item }}"]
+        removes: "{{ item }}"
+      loop: >-
+        {{ blivet_output.mounts | d([]) | selectattr('pending_luks_mount', 'defined')
+           | map(attribute='pending_luks_mount') | difference(__storage_completed_luks_mounts) }}
 
 - name: Record role success fingerprint
   sr_fingerprint:

@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: MIT
+# Assisted by OpenCode using model GPT-6.2 Astra
+---
+- name: Run the role with the selected LUKS policy
+  ansible.builtin.include_tasks:
+    file: run_role_with_clear_facts.yml
+    apply:
+      check_mode: "{{ transition[1] }}"
+  vars:
+    policy: "{{ {} if transition[0] == 'omitted' else {'encryption_luks_final_state': transition[0]} }}"
+    storage_pools: ["{{ storage_test_pool }}"]
+
+- name: Read the actual mapping state
+  ansible.builtin.command:
+    argv: [lsblk, -nr, -o, TYPE, /dev/final_state_test/manual]
+  changed_when: false
+  register: storage_test_stack
+
+- name: Read the actual mount ID
+  ansible.builtin.command:
+    argv: "{{ storage_test_read_mount_id }}"
+  changed_when: false
+  register: storage_test_mount_result
+
+- name: Check the result, the runtime state and preservation of existing mounts
+  ansible.builtin.assert:
+    that:
+      - transition[0] == 'omitted' or blivet_output.changed == transition[3]
+      - "('crypt' in storage_test_stack.stdout_lines) == (transition[2] != 'closed')"
+      - (storage_test_mount_result.stdout | length > 0) == (transition[2] == 'mounted')
+      - >-
+        not (transition[0] in ['preserve', 'open'] and transition[2] == 'mounted') or
+        storage_test_mount_result.stdout == storage_test_mount_id
+
+- name: Remember the mount ID for the next transition
+  ansible.builtin.set_fact:
+    storage_test_mount_id: "{{ storage_test_mount_result.stdout }}"
