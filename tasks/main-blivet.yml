@@ -120,10 +120,6 @@
       when:
         - __storage_fstab.stat.exists
         - blivet_output is changed
-  rescue:
-    - name: Failed message
-      fail:
-        msg: "{{ ansible_failed_result }}"
 
 - name: Show blivet_output
   debug:
