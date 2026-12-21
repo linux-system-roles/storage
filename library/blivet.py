@@ -486,6 +486,40 @@ if BLIVET_PACKAGE:
     if "raid0" not in devicelibs.lvm.raid_seg_types:
         devicelibs.lvm.raid_seg_types.append("raid0")
 
+    # Assisted by goose using model(s) glm-5-3
+    # blivet (all versions, including current master) does not recognize the
+    # kernel's "write-pending" md array state as active.
+    # MDRaidArrayDevice.status reads /sys/block/mdX/md/array_state and only
+    # accepts "clean", "active", "active-idle", "readonly" and "read-auto" as
+    # meaning the array is running.  While a superblock update is in flight,
+    # e.g. right after a write to the array, the kernel reports
+    # "write-pending" and blivet reports the running array as inactive.
+    # This breaks removing an encrypted md RAID (e.g. an lvm pool with
+    # raid_level and encryption): destroying the LUKS device also tears down
+    # its parent md array, and MDRaidArrayDevice.teardown() skips the
+    # cryptsetup luksClose that normally runs as part of _pre_teardown() when
+    # status is False, but then runs "mdadm --stop" anyway, which fails with
+    #     mdadm: Cannot get exclusive access to /dev/md/<name>: Perhaps a
+    #     running process, mounted filesystem or active volume group?
+    # because the dm-crypt device still holds the array open.  Whether the
+    # removal fails depends on whether the status check happens while the
+    # superblock update is still in flight, which is why this only fails
+    # intermittently.  Treat "write-pending" as active so that status
+    # reflects that the array is really running and teardown runs the
+    # luksClose before stopping the array.
+    _md_array_class = getattr(devices, 'MDRaidArrayDevice', None)
+    # _true_status_strings in blivet >= 2, _trueStatusStrings in blivet 1.x
+    # (RHEL 7's blivet3)
+    for _attr in ('_true_status_strings', '_trueStatusStrings'):
+        _prop = getattr(_md_array_class, _attr, None)
+        if not isinstance(_prop, property):
+            continue
+
+        def _md_true_status_strings(self, _orig_fget=_prop.fget):
+            return tuple(_orig_fget(self)) + ("write-pending",)
+
+        setattr(_md_array_class, _attr, property(_md_true_status_strings))
+
 
 MAX_TRIM_PERCENT = 2
 
